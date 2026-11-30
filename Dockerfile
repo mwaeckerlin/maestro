@@ -56,8 +56,10 @@ RUN rm -rf app/postprocessing/seedvc/.git
 RUN python3 /opt/maestro/bin/upstream-install.py foreign-libraries
 WORKDIR /opt/maestro/src/ui
 RUN --mount=type=cache,id=/home/somebody/.npm,target=/root/.npm npm ci
-# Relative asset URLs, so the interface also works below a path prefix.
-RUN npm run build -- --base=./
+# Relative asset URLs, so the interface also works below a path prefix. Vite
+# builds directly: the build script of upstream's `npm run build` takes no
+# --base, and its receipt is for upstream's own checks.
+RUN npx vite build --base=./
 COPY app/maestro-base-path.js dist/maestro-base-path.js
 RUN sed -i 's#<head>#<head><script src="./maestro-base-path.js"></script>#' dist/index.html
 RUN grep -q 'src="./maestro-base-path.js"' dist/index.html

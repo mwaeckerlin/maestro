@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-11-30 **1.0.12**
+    - The interface builds with the current upstream Maestro: upstream's `npm run build` accepts no `--base` any more, so the image runs `vite build --base=./` itself and the interface keeps its relative asset addresses
+
 - 2026-11-30 **1.0.11**
     - The image builds again with the current upstream Maestro: upstream moved `launcher_profile.js` into `scripts/pinokio/`, and the build, which could not find the file, took the newest Python instead of the 3.11 of the Sol runtime and stopped at `torchcodec`
 
