@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-11-30 **1.0.14**
+    - The end-to-end test runner builds on the current `python:slim`: Playwright's driver needs `libatomic`, which that image no longer carries, so the runner installs it
+
 - 2026-11-30 **1.0.13**
     - PyTorch imports again with the current upstream Maestro: upstream's `torch.js` installs torch, torchvision and torchaudio without their dependencies, so the CUDA 13 libraries such as `libcurand.so.10` were missing; the build installs those dependencies next
     - The runtime test reads the profile of the Sol runtime where upstream keeps it now, and checks a file of the source root that exists in the current upstream
