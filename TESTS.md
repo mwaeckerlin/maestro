@@ -48,6 +48,10 @@ Runs inside the image, without a GPU.
 - **F14** `tests/compose-contract.sh` › docker-compose_ports_bind_address, readme_example_ports_bind_address, selftest_fixed_address_detected — every port published in `docker-compose.yml` and in the YAML examples of the README starts with `${BIND_ADDRESS:+${BIND_ADDRESS:-}:}`, and an entry without it or with a fixed default address is detected.
 - **F14** `tests/compose-contract.sh` › docker-compose_rendered_every_address, docker-compose_renders_without_warning, docker-compose_rendered_bind_address — `docker compose config` renders without a warning, without a host address while `BIND_ADDRESS` is unset or empty, and with exactly the address `BIND_ADDRESS` names when it is set.
 
+## Upstream layout contract
+
+- **F1** `tests/upstream-contract.sh` › profile_in_scripts_pinokio, profile_in_root, missing_profile_names_the_current_path — `bin/upstream-install.py python-version` reads the Python of the Sol runtime from `scripts/pinokio/launcher_profile.js`, where upstream keeps it now, and from the root where an older source has it, and a source with neither stops with a message naming the current path (regression: upstream moved the file and the build failed in the arm64 job with the newest Python, because the version lookup read a file that no longer exists).
+
 ## Start contract
 
 `tests/run-start.sh`: the image started with the `docker run` of the README, without a GPU.

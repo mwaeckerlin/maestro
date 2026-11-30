@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-11-30 **1.0.11**
+    - The image builds again with the current upstream Maestro: upstream moved `launcher_profile.js` into `scripts/pinokio/`, and the build, which could not find the file, took the newest Python instead of the 3.11 of the Sol runtime and stopped at `torchcodec`
+
 - 2026-11-30 **1.0.10**
     - `BIND_ADDRESS` limits the port that the sample stack publishes to one address of the host, `127.0.0.1` for the local machine alone; without it the port stays on every address, as before. The README states that Maestro has no authentication
     - The architecture of the image is documented in `ARCHITECTURE.md`, with diagrams

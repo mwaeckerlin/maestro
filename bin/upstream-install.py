@@ -37,6 +37,10 @@ from pathlib import Path
 MACHINE_TAGS = {"x86_64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 
 
+# where upstream keeps launcher_profile.js, the current place first
+PROFILE_PATHS = ("scripts/pinokio/launcher_profile.js", "launcher_profile.js")
+
+
 def fail(message):
     raise SystemExit(f"upstream-install: {message}")
 
@@ -49,11 +53,13 @@ def read(path):
 
 
 def python_version():
-    """The Python of the Sol runtime profile in launcher_profile.js."""
-    source = read("launcher_profile.js")
+    """The Python of the Sol runtime profile in launcher_profile.js, which
+    upstream moved from the root to scripts/pinokio/."""
+    profile = next((path for path in PROFILE_PATHS if Path(path).is_file()), PROFILE_PATHS[0])
+    source = read(profile)
     match = re.search(r'env:\s*"env-sol",\s*python:\s*"([0-9.]+)"', source)
     if not match:
-        fail("launcher_profile.js names no Python version for the env-sol runtime")
+        fail(f"{profile} names no Python version for the env-sol runtime")
     return match.group(1)
 
 
