@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-11-30 **1.0.15**
+    - The browser tests of the base path run with the current pytest: the test runner installs `pytest-playwright[base-url]`, whose `base_url` fixture replaces the deprecated one that pytest 9.2 turns into an error under `-W error`
+
 - 2026-11-30 **1.0.14**
     - The end-to-end test runner builds on the current `python:slim`: Playwright's driver needs `libatomic`, which that image no longer carries, so the runner installs it
 

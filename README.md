@@ -116,7 +116,7 @@ npm test
 
 `npm run build` builds the image with Docker Compose and starts over up to three times when the build fails, because a name lookup or a download that breaks off ends the whole build while the finished steps stay cached; `npm test` runs every suite. None of them needs a GPU, because the build hosts and the GitHub runners have none.
 
-GitHub Actions builds the image and publishes it on Docker Hub on every push to `master`, and in an hourly check when upstream Maestro, a base image or a download changed or the image is a week old ([.github/workflows/docker.yml](.github/workflows/docker.yml), the reusable workflow of [mwaeckerlin/scratch]), natively for `linux/amd64` and `linux/arm64`. Each build is published as `latest`, as the day of the build (`20261130`), as the version of `package.json` (`1.0.14`) and as both together (`1.0.14-20261130`), so a rebuild of the same version stays addressable.
+GitHub Actions builds the image and publishes it on Docker Hub on every push to `master`, and in an hourly check when upstream Maestro, a base image or a download changed or the image is a week old ([.github/workflows/docker.yml](.github/workflows/docker.yml), the reusable workflow of [mwaeckerlin/scratch]), natively for `linux/amd64` and `linux/arm64`. Each build is published as `latest`, as the day of the build (`20261130`), as the version of `package.json` (`1.0.15`) and as both together (`1.0.15-20261130`), so a rebuild of the same version stays addressable.
 
 `npm test` runs, and fails on any single error:
 
