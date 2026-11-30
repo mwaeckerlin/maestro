@@ -57,6 +57,29 @@ else
     _fail "missing_profile_names_the_current_path" "${result}"
 fi
 
+# torch.js installs torch with --no-deps; the helper asks for its dependencies
+# once more, without --no-deps, with the index of torch as an extra index
+result=$(python3 -I - "${HELPER}" << 'PYTHON' 2>&1
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("upstream_install", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+torch = ("uv pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 "
+         "--index-url https://download.pytorch.org/whl/cu130 --force-reinstall --no-deps")
+print(" ".join(module.dependency_command(torch) or ["none"]))
+print(module.dependency_command("uv pip install 'triton>=3.6,<3.7' --force-reinstall"))
+PYTHON
+)
+expected="uv pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match
+None"
+if [[ "${result}" == "${expected}" ]]; then
+    _pass "torch_dependencies_installed_after_no_deps"
+else
+    _fail "torch_dependencies_installed_after_no_deps" "${result}"
+fi
+
 echo ""
 echo "==> Upstream layout contract results: ${PASS} passed, ${FAIL} failed"
 if [[ ${FAIL} -gt 0 ]]; then

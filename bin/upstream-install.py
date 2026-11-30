@@ -262,6 +262,35 @@ def machine_tag():
     return machine
 
 
+def dependency_command(command):
+    """The command that installs what a `--no-deps` install of torch left out, or None.
+
+    torch.js installs torch, torchvision and torchaudio with `--no-deps`, so the
+    CUDA libraries the CUDA 13 build needs (nvidia-cuda-runtime, nvidia-curand
+    and the others of its metadata) arrive only if something else requires them;
+    without them `import torch` stops at libcurand.so.10. The command asks for
+    the same packages again, without `--no-deps` and `--force-reinstall`, with
+    the index of torch as an extra one: the installed packages already match, so
+    uv installs the missing dependencies and nothing else.
+    """
+    words = shlex.split(command)
+    if "--no-deps" not in words or not any(word.startswith("torch==") for word in words[3:]):
+        return None
+    packages, index, position = [], None, 3
+    while position < len(words):
+        word = words[position]
+        if word == "--index-url":
+            index = words[position + 1]
+            position += 2
+            continue
+        if not word.startswith("-"):
+            packages.append(word)
+        position += 1
+    if not index:
+        return None
+    return ["uv", "pip", "install", *packages, "--extra-index-url", index, "--index-strategy", "unsafe-best-match"]
+
+
 def install_torch():
     for command, skipped in torch_installs(machine_tag()):
         if skipped:
@@ -269,6 +298,10 @@ def install_torch():
             continue
         print(f"upstream-install: {command}", flush=True)
         subprocess.run(shlex.split(command), check=True)
+        dependencies = dependency_command(command)
+        if dependencies:
+            print(f"upstream-install: {' '.join(dependencies)}", flush=True)
+            subprocess.run(dependencies, check=True)
 
 
 def optional_kernels(script):

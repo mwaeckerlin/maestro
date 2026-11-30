@@ -1,5 +1,9 @@
 # Changelog
 
+- 2026-11-30 **1.0.13**
+    - PyTorch imports again with the current upstream Maestro: upstream's `torch.js` installs torch, torchvision and torchaudio without their dependencies, so the CUDA 13 libraries such as `libcurand.so.10` were missing; the build installs those dependencies next
+    - The runtime test reads the profile of the Sol runtime where upstream keeps it now, and checks a file of the source root that exists in the current upstream
+
 - 2026-11-30 **1.0.12**
     - The interface builds with the current upstream Maestro: upstream's `npm run build` accepts no `--base` any more, so the image runs `vite build --base=./` itself and the interface keeps its relative asset addresses
 

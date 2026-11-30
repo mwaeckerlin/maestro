@@ -79,7 +79,8 @@ print("==> Runtime contract: Maestro image")
 
 @check("python_version_is_upstream_runtime")
 def _():
-    profile = (SOURCE / "launcher_profile.js").read_text(encoding="utf-8")
+    path = SOURCE / "scripts" / "pinokio" / "launcher_profile.js"
+    profile = (path if path.is_file() else SOURCE / "launcher_profile.js").read_text(encoding="utf-8")
     expected = re.search(r'env:\s*"env-sol",\s*python:\s*"([0-9.]+)"', profile).group(1)
     actual = f"{sys.version_info.major}.{sys.version_info.minor}"
     assert actual == expected, f"Python {actual}, upstream runtime {expected}"
@@ -317,7 +318,8 @@ def _():
         assert app_dir == state / "app"
         assert (app_dir / "launch.py").is_file() and not (app_dir / "launch.py").is_symlink()
         assert (state / "ui" / "dist" / "index.html").is_file()
-        assert (state / "maestro_simplified_icon_alpha.png").is_file()
+        # every other file of the source root is linked into the state directory
+        assert (state / "LICENSE").is_file()
         # Maestro writes its settings into its app directory: the copy takes them
         (app_dir / "settings").mkdir(exist_ok=True)
         (app_dir / "settings" / "kept.json").write_text("{}")

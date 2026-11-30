@@ -50,6 +50,7 @@ Runs inside the image, without a GPU.
 
 ## Upstream layout contract
 
+- **F3** `tests/upstream-contract.sh` › torch_dependencies_installed_after_no_deps — for a `--no-deps` install of torch the helper issues the same packages again without `--no-deps` and with the index of torch as an extra index, and for another line it issues nothing (regression: `libcurand.so.10` was missing, because torch.js installs torch without its CUDA 13 dependencies).
 - **F1** `tests/upstream-contract.sh` › profile_in_scripts_pinokio, profile_in_root, missing_profile_names_the_current_path — `bin/upstream-install.py python-version` reads the Python of the Sol runtime from `scripts/pinokio/launcher_profile.js`, where upstream keeps it now, and from the root where an older source has it, and a source with neither stops with a message naming the current path (regression: upstream moved the file and the build failed in the arm64 job with the newest Python, because the version lookup read a file that no longer exists).
 
 ## Start contract
