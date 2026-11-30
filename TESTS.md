@@ -43,6 +43,11 @@ Runs inside the image, without a GPU.
 - **F11** `tests/runtime/check_runtime.py` › taichi_importable — `taichi` imports, on aarch64 as `gstaichi`, with `init` and `kernel`.
 - **F11** `tests/runtime/check_runtime.py` › no_shared_library_of_another_architecture — no ELF shared library in the environment or the source is built for another architecture than the image.
 
+## Compose contract
+
+- **F14** `tests/compose-contract.sh` › docker-compose_ports_bind_address, readme_example_ports_bind_address, selftest_fixed_address_detected — every port published in `docker-compose.yml` and in the YAML examples of the README starts with `${BIND_ADDRESS:+${BIND_ADDRESS:-}:}`, and an entry without it or with a fixed default address is detected.
+- **F14** `tests/compose-contract.sh` › docker-compose_rendered_every_address, docker-compose_renders_without_warning, docker-compose_rendered_bind_address — `docker compose config` renders without a warning, without a host address while `BIND_ADDRESS` is unset or empty, and with exactly the address `BIND_ADDRESS` names when it is set.
+
 ## Start contract
 
 `tests/run-start.sh`: the image started with the `docker run` of the README, without a GPU.

@@ -1,5 +1,10 @@
 # Changelog
 
+- 2026-11-30 **1.0.10**
+    - `BIND_ADDRESS` limits the port that the sample stack publishes to one address of the host, `127.0.0.1` for the local machine alone; without it the port stays on every address, as before. The README states that Maestro has no authentication
+    - The architecture of the image is documented in `ARCHITECTURE.md`, with diagrams
+    - The README names the tags every build is published under, the day, the version and both together, and the hourly check that rebuilds the image when one of its sources changed; its commands can be copied as they stand
+
 - 2026-10-26 **1.0.9**
     - The arm64 image carries no prebuilt library for x86_64: upstream now ships compiled helpers for x86_64 only, such as the VRAM allocator `app/mmgp/allocator/vmm_alloc_linux_x86_64.so`; Maestro picks such a file by machine and never loads it on arm64, and the build removes it there
 
