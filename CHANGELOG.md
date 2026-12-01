@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.19**
+    - A push cancels the running pipeline of an earlier commit of the same branch
+
 - 2026-12-01 **1.0.18**
     - The end-to-end and runtime runs keep their stack when they cannot read the owner labels of the containers: a failed listing no longer counts as «no foreign container»
 
