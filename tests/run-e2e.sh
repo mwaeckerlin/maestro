@@ -13,11 +13,14 @@ cd "$(dirname "$0")/.."
 export E2E_OWNER="maestro-e2e-$$-$(date +%s)"
 export COMPOSE_PROJECT_NAME="$E2E_OWNER" E2E_HARNESS_IMAGE="$E2E_OWNER-harness" E2E_PROXY_IMAGE="$E2E_OWNER-proxy" E2E_RUNNER_IMAGE="$E2E_OWNER-runner"
 
-# no container of the project carries another owner label
+# no container of the project carries another owner label; a failed listing
+# proves nothing, so it counts as not owned and the resources stay
 owned() {
-    local foreign
-    foreign=$(docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --format '{{.Label "maestro.e2e-owner"}}' | grep -c -v -x "$E2E_OWNER" || true)
-    [[ "$foreign" == 0 ]]
+    local listing
+    listing=$(docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --format '{{.Label "maestro.e2e-owner"}}') || return 1
+    [[ -z "$listing" ]] && return 0
+    grep -q -v -x "$E2E_OWNER" <<< "$listing" && return 1
+    return 0
 }
 cleanup() {
     owned || { echo "the project $COMPOSE_PROJECT_NAME holds a container of another owner and stays"; return 0; }

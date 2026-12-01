@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.18**
+    - The end-to-end and runtime runs keep their stack when they cannot read the owner labels of the containers: a failed listing no longer counts as «no foreign container»
+
 - 2026-12-01 **1.0.17**
     - Each end-to-end and runtime run owns its compose project, its images and an owner label, removes only containers that carry its owner and only its own images instead of every image of a fixed project, and labels its containers for the machine queue, so a second checkout or a concurrent run keeps its containers, volumes and images
 

@@ -12,11 +12,14 @@ cd "$(dirname "$0")/.."
 export RUNTIME_OWNER="maestro-runtime-$$-$(date +%s)"
 export COMPOSE_PROJECT_NAME="$RUNTIME_OWNER" RUNTIME_IMAGE="$RUNTIME_OWNER-test"
 
-# no container of the project carries another owner label
+# no container of the project carries another owner label; a failed listing
+# proves nothing, so it counts as not owned and the resources stay
 owned() {
-    local foreign
-    foreign=$(docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --format '{{.Label "maestro.runtime-owner"}}' | grep -c -v -x "$RUNTIME_OWNER" || true)
-    [[ "$foreign" == 0 ]]
+    local listing
+    listing=$(docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --format '{{.Label "maestro.runtime-owner"}}') || return 1
+    [[ -z "$listing" ]] && return 0
+    grep -q -v -x "$RUNTIME_OWNER" <<< "$listing" && return 1
+    return 0
 }
 cleanup() {
     owned || { echo "the project $COMPOSE_PROJECT_NAME holds a container of another owner and stays"; return 0; }
