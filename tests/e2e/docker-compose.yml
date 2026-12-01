@@ -4,18 +4,27 @@
 #   proxy       -> Traefik with the route of the Swarm deployment:
 #                  /spark-test/maestro stripped and forwarded to the harness
 #   test-runner -> pytest with Playwright/Chromium
-name: maestro-e2e
+# tests/run-e2e.sh names the compose project, the images and the owner label of
+# each run.
+
+# the machine queue attributes the containers to the run that started them, and
+# tests/run-e2e.sh removes only a stack whose containers carry its owner
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  maestro.e2e-owner: ${E2E_OWNER:?run the stack through tests/run-e2e.sh}
 
 services:
 
   harness:
-    image: maestro-e2e-harness
+    labels: *labels
+    image: ${E2E_HARNESS_IMAGE:?run the stack through tests/run-e2e.sh}
     build:
       context: harness
     pull_policy: build
 
   proxy:
-    image: maestro-e2e-proxy
+    labels: *labels
+    image: ${E2E_PROXY_IMAGE:?run the stack through tests/run-e2e.sh}
     build:
       context: proxy
     pull_policy: build
@@ -25,7 +34,8 @@ services:
         condition: service_healthy
 
   test-runner:
-    image: maestro-e2e-runner
+    labels: *labels
+    image: ${E2E_RUNNER_IMAGE:?run the stack through tests/run-e2e.sh}
     build:
       context: .
     pull_policy: build

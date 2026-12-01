@@ -1,9 +1,17 @@
 # Runtime contract: runs check_runtime.py inside the built image, without a GPU.
-name: maestro-runtime
+# tests/run-runtime.sh names the compose project, the image and the owner label
+# of each run.
+
+# the machine queue attributes the containers to the run that started them, and
+# tests/run-runtime.sh removes only a stack whose containers carry its owner
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  maestro.runtime-owner: ${RUNTIME_OWNER:?run the stack through tests/run-runtime.sh}
 
 services:
   runtime:
-    image: maestro-runtime-test
+    labels: *labels
+    image: ${RUNTIME_IMAGE:?run the stack through tests/run-runtime.sh}
     build:
       context: .
     pull_policy: build

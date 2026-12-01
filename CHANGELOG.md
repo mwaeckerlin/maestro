@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.17**
+    - Each end-to-end and runtime run owns its compose project, its images and an owner label, removes only containers that carry its owner and only its own images instead of every image of a fixed project, and labels its containers for the machine queue, so a second checkout or a concurrent run keeps its containers, volumes and images
+
 - 2026-12-01 **1.0.16**
     - The README, the architecture document and the feature list use the headings, the licence reference and the published tags of the current release
 
