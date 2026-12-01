@@ -16,12 +16,8 @@ export COMPOSE_PROJECT_NAME="$RUNTIME_OWNER" RUNTIME_IMAGE="$RUNTIME_OWNER-test"
 # every container of the project carries this run's owner; a failed listing and a
 # container without an owner count as not owned, and the resources stay
 owned() { owned_by maestro.runtime-owner "$RUNTIME_OWNER"; }
-cleanup() {
-    owned || { echo "the project $COMPOSE_PROJECT_NAME holds a container of another owner and stays"; return 0; }
-    docker compose -f "$COMPOSE" down --remove-orphans 2>/dev/null || true
-    docker image rm "$RUNTIME_IMAGE" "$RUNTIME_APP_IMAGE" > /dev/null 2>&1 || true
-}
-trap cleanup EXIT
+stack_down() { docker compose -f "$COMPOSE" down --remove-orphans > /dev/null 2>&1; }
+trap 'finish maestro.runtime-owner "$RUNTIME_OWNER" "$RUNTIME_IMAGE" "$RUNTIME_APP_IMAGE"' EXIT
 owned || exit 1
 
 # the image under test: the run holds it under a tag of its own from here on, so
