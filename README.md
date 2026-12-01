@@ -1,22 +1,14 @@
-# Headless Maestro Docker Image
+# Maestro
 
-[mwaeckerlin/maestro] runs [Maestro], the studio for image, video and music generation on the WanGP pipeline, as a server container on an NVIDIA GPU: no Pinokio, no desktop, no shell in the image.
+[mwaeckerlin/maestro] runs [Maestro], the image, video and music studio built on WanGP, on an NVIDIA GPU server. Use its browser interface, Director and editor without installing a desktop launcher on the server.
 
-Upstream installs Maestro through the Pinokio desktop launcher only. This image performs the same installation steps at build time and starts Maestro from environment variables, so it runs on a headless GPU server, in Docker Compose or in a Swarm, behind a reverse proxy and below a path of its own.
+The image performs Pinokio's installation steps at build time and starts Maestro from environment variables. It runs without Pinokio, a desktop or a shell, in Docker Compose or Swarm, behind a reverse proxy and below a shared URL path. Maestro uses the WanGP Non-Commercial Evaluation License 1.1; the [licence section](#licence) explains its conditions and those of the bundled components.
 
 All features are listed in [FEATURES.md](FEATURES.md), all tests in [TESTS.md](TESTS.md), the architecture is described in [ARCHITECTURE.md](ARCHITECTURE.md); `npm run build:doc` renders its diagrams with PlantUML.
 
 The image is a production service image and runs directly. It is built on [mwaeckerlin/ubuntu-very-base] and ships on the headless runtime base [mwaeckerlin/ubuntu-scratch], the Ubuntu counterparts of [mwaeckerlin/very-base] and [mwaeckerlin/scratch]: PyTorch and the CUDA wheels exist for glibc only, so the Alpine bases cannot carry them.
 
-## Licence of Maestro
-
-The MIT licence in [LICENSE](LICENSE) covers only the files of this repository: the Dockerfile, the helpers, the tests and the documentation. The image contains Maestro, which is based on WanGP and is distributed under one licence only, the **WanGP Non-Commercial Evaluation License 1.1** ([summary](https://github.com/Blizaine/Maestro/blob/main/LICENSE), [full text](https://github.com/Blizaine/Maestro/blob/main/app/LICENSE.txt)); there is no alternative open source licence for Maestro itself. The full text ships in the image at `/opt/maestro/src/app/LICENSE.txt`.
-
-- **Permitted:** using the image for your own, non-commercial purposes, headless included, and selling the generated images, videos and audio with a notice that they were produced with WanGP.
-- **Not permitted without a commercial licence from the WanGP licensor:** running Maestro as a hosted service for paying customers, selling it or offering it as part of a paid product or API. Section 1.5 c) of the licence also counts services that end users access or invoke, paid or not, as commercial use; a deployment for the operator's own use stays outside it.
-- **Components keep their own licences:** the voice conversion `maestro-seedvc` is GPL-3.0, other bundled parts are MIT or Apache-2.0 (upstream `THIRD_PARTY_NOTICES.md`). Model weights have their own terms, which Maestro downloads on first use: Qwen Image 2.1 carries a research and evaluation licence, commercial use needs a separate licence from Qwen; YuE2 music weights are non-commercial.
-
-## Interfaces
+## Studio
 
 - **Studio** — the React interface at `/`: image, video and music generation, the Director, characters, the editor
 - **Classic interface** — the WanGP Gradio interface at `/classic/`
@@ -24,7 +16,11 @@ The MIT licence in [LICENSE](LICENSE) covers only the files of this repository: 
 
 Maestro downloads a model the first time it is used and keeps it in the model directory.
 
-## Usage
+Open the URL supplied by the administrator. Use Studio for image, video and audio generation, Director for productions, and Editor for the timeline. The upstream [Studio guide](https://github.com/Blizaine/Maestro/blob/main/docs/Studio-controls.md), [Director guide](https://github.com/Blizaine/Maestro/blob/main/docs/Director-controls.md) and [user guides](https://github.com/Blizaine/Maestro/blob/main/docs/README.md) explain the model-specific controls and workflows.
+
+## Administration
+
+### Installation
 
 Requirements on the host: an NVIDIA GPU with driver 580 or newer (CUDA 13) and the [NVIDIA container toolkit].
 
@@ -34,9 +30,7 @@ docker run -d --name maestro --gpus all -p 42003:42003 -v maestro-models:/models
 
 Browse to `http://localhost:42003`. With Docker Compose, [docker-compose.yml](docker-compose.yml) does the same: `npm start`. Compose publishes the port on every address of the host, IPv4 and IPv6, as long as `BIND_ADDRESS` is unset or empty; `BIND_ADDRESS=127.0.0.1` limits it to the local machine. Maestro has no authentication of its own: everyone who reaches the published port uses the studio and its GPU, so publish it on a trusted network only or behind a proxy that authenticates.
 
-## Administration
-
-### Environment Variables
+### Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -54,9 +48,9 @@ The server listens on port 42003; another port outside is the port mapping of th
 
 The container runs as `somebody` of [mwaeckerlin/ubuntu-scratch], uid 100, gid 1000, member of the group `shared-access` (gid 500), the same user as in [mwaeckerlin/scratch]; the volumes must be writable for it, and a volume shared with another image of the family is shared through `shared-access`.
 
-### Maestro Settings
+### Maestro settings
 
-Maestro tunes itself to the detected hardware on its first start and keeps its settings in `wgp_config.json`. `MAESTRO_CONFIG` overrides any of them. On a machine whose GPU shares its memory with other services, such as the NVIDIA GB10 with 128 GB of unified memory, offloading and tiling keep Maestro from holding everything at once:
+Maestro tunes itself to the detected hardware on its first start and keeps its settings in `wgp_config.json`. `MAESTRO_CONFIG` overrides any of them. On a machine whose GPU shares its memory with other services, such as the NVIDIA GB10 with 128GB of unified memory, offloading and tiling keep Maestro from holding everything at once:
 
 ```bash
 MAESTRO_CONFIG='{"profile":4,"video_profile":4,"image_profile":4,"vae_config":3,"services":{"auto_performance":false}}'
@@ -66,7 +60,7 @@ MAESTRO_CONFIG='{"profile":4,"video_profile":4,"image_profile":4,"vae_config":3,
 - `vae_config` — `0` automatic, `1` full, `2` medium tiling, `3` aggressive tiling
 - `services.auto_performance: false` — Maestro keeps these values instead of re-tuning them after an update
 
-### Behind a Reverse Proxy Below a Path
+### Reverse proxy
 
 Route a prefix to the container and strip it; the proxy must send `X-Forwarded-Prefix`, which Traefik's `stripPrefix` does. Example with Traefik labels for the prefix `/spark-4d3f/maestro`:
 
@@ -88,7 +82,7 @@ The image declares a `HEALTHCHECK`: healthy once the interface at `/` answers, w
 - **Logs contain prompts.** Maestro prints the prompt of every task to standard output, without a switch to turn it off. Where no prompt may reach a disk, run the container with a logging driver that writes nothing locally (`--log-driver none`, Swarm `logging: driver: none`).
 - Telemetry of HuggingFace and Gradio is switched off; the Tailscale route of the Pinokio launcher is not started.
 
-### GPU Access in a Swarm
+### Swarm GPU access
 
 A Swarm service has no `--gpus`. Set `"default-runtime": "nvidia"` in `/etc/docker/daemon.json` of the GPU node; the image sets `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`, which the NVIDIA runtime reads.
 
@@ -132,27 +126,35 @@ The running Maestro server is not measured: it needs an NVIDIA GPU, and no build
 
 ## Internals
 
-### Build Stages
+### Build stages
 
 1. **`build`** — `mwaeckerlin/ubuntu-very-base` with the build tools, [uv], the upstream source (`MAESTRO_SOURCE`, fetched by BuildKit, which compares the remote commit on every build) and the virtual environment with upstream's Python version.
 2. **`install`** — the steps of upstream's `install.js`: `requirements.txt`, PyTorch with xformers and Triton from `torch.js`, the optional acceleration and GGUF kernels, `maestro-seedvc`, the React interface built with relative asset URLs and the base path script. `bin/upstream-install.py` reads every version from the launcher files, so no version number is written in this repository. `bin/collect-runtime.py` then collects the shared libraries of every binary, ffmpeg, git and gcc into the directory the final stage copies, and refuses a result that contains a shell.
 3. **final** — `mwaeckerlin/ubuntu-scratch` with that directory, the Python runtime and the read-only Maestro source.
 
-### Build Warnings of Upstream
+### Upstream build warnings
 
-Vite reports two warnings while it builds the React interface: its main bundle exceeds 500 kB, and `ui/src/editor/useEditorStore.ts` is imported both dynamically and statically. Both come from the upstream source, which the image builds unchanged; removing them would mean patching Maestro itself.
+Vite reports two warnings while it builds the React interface: its main bundle exceeds 500kB, and `ui/src/editor/useEditorStore.ts` is imported both dynamically and statically. Both come from the upstream source, which the image builds unchanged; removing them would mean patching Maestro itself.
 
-### gcc in the Runtime
+### Runtime compiler
 
 Triton compiles a small C launcher for every CUDA kernel the first time it runs, with the C compiler and the Python headers. gcc, the assembler, the linker and the C library headers are therefore part of the runtime; none of them is a shell, and gcc starts its stages directly.
 
-### ldconfig Binary
+### ldconfig
 
 Triton finds `libcuda.so` with `/sbin/ldconfig -p`, and `ctypes.util.find_library` does the same. Where Ubuntu ships `/sbin/ldconfig` as a shell script around `ldconfig.real`, the script cannot run without a shell, so the build copies the binary under that name.
 
-### Base Path Mechanism
+### Base path mechanism
 
 Maestro has no setting for a base path: its interface requests `/api/v1/…` and its answers contain root-absolute file addresses. `app/maestro-base-path.js` loads before the bundle, takes the prefix from the address the page was loaded from and rebases every root-absolute URL the page requests. `app/maestro_serve.py` turns `X-Forwarded-Prefix` into the ASGI `root_path`, which the Gradio interface builds its URLs from, and puts the prefix in front of a root-absolute `Location` of a redirect.
+
+## Licence
+
+The MIT licence in [LICENSE](LICENSE) covers only the files of this repository: the Dockerfile, the helpers, the tests and the documentation. The image contains Maestro, which is based on WanGP and is distributed under one licence only, the **WanGP Non-Commercial Evaluation License 1.1** ([summary](https://github.com/Blizaine/Maestro/blob/main/LICENSE), [full text](https://github.com/Blizaine/Maestro/blob/main/app/LICENSE.txt)); there is no alternative open source licence for Maestro itself. The full text ships in the image at `/opt/maestro/src/app/LICENSE.txt`.
+
+- **Permitted:** using the image for your own, non-commercial purposes, headless included, and selling the generated images, videos and audio with a notice that they were produced with WanGP.
+- **Not permitted without a commercial licence from the WanGP licensor:** running Maestro as a hosted service for paying customers, selling it or offering it as part of a paid product or API. Section 1.5 c) of the licence also counts services that end users access or invoke, paid or not, as commercial use; a deployment for the operator's own use stays outside it.
+- **Components keep their own licences:** the voice conversion `maestro-seedvc` is GPL-3.0, other bundled parts are MIT or Apache-2.0 (upstream `THIRD_PARTY_NOTICES.md`). Model weights have their own terms, which Maestro downloads on first use: Qwen Image 2.1 carries a research and evaluation licence, commercial use needs a separate licence from Qwen; YuE2 music weights are non-commercial.
 
 [Maestro]: https://github.com/Blizaine/Maestro "Maestro on GitHub"
 

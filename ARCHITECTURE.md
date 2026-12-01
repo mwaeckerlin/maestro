@@ -1,4 +1,4 @@
-# maestro Architecture
+# Maestro architecture
 
 - **Subject:** the image `mwaeckerlin/maestro`, which runs the [generation studio](#generation-studio) headless on a [GPU](#gpu), as the repository builds and publishes it
 - **Audience:** operators who run the image on a [GPU](#gpu) server, developers who change the image
@@ -81,7 +81,7 @@ result --> studio
 | The [build stage](#build-stage) builds on `mwaeckerlin/ubuntu-very-base`, the [final stage](#final-stage) on `mwaeckerlin/ubuntu-scratch`: the wheels of `torch` for the [GPU](#gpu) exist for the GNU C library only. | `Dockerfile`, README |
 | No version number stands in the repository; `bin/upstream-install.py` reads them from upstream's launcher files. | `bin/upstream-install.py` |
 | The studio needs a [GPU](#gpu) with driver 580 or newer to start; build hosts and runners have none. | README, TESTS.md |
-| The studio is under the WanGP Non-Commercial Evaluation License 1.1; the MIT licence of the repository covers only its own files. | README, «Licence of Maestro» |
+| The studio is under the WanGP Non-Commercial Evaluation License 1.1; the MIT licence of the repository covers only its own files. | README, «Licence» |
 | Builds and tests run through the npm scripts; `npm run build` repeats `docker compose build` up to three times. | `package.json` |
 | The workflow runs on `master` only. | `.github/workflows/docker.yml` |
 
@@ -286,7 +286,7 @@ deploy --> reg : join into all tags
 
 </details>
 
-`.github/workflows/docker.yml` calls the shared workflow `mwaeckerlin/scratch/.github/workflows/docker-image.yml@master` with the architectures amd64 and arm64 and `free-disk: true`, on every push to `master`, every hour at minute 17 and on a manual start. The hourly run builds when upstream, a base image or a download changed or the published image is a week old. A native runner per architecture removes the preinstalled software of the runner, builds, runs `npm test` and pushes under the architecture tag; the job `deploy` joins both. With version 1.0.10 of `package.json` the image is published as `latest`, `<YYYYMMDD>`, `1.0.10` and `1.0.10-<YYYYMMDD>`. The token comes from the secret `DOCKERHUB_TOKEN`.
+`.github/workflows/docker.yml` calls the shared workflow `mwaeckerlin/scratch/.github/workflows/docker-image.yml@master` with the architectures amd64 and arm64 and `free-disk: true`, on every push to `master`, every hour at minute 17 and on a manual start. The hourly run builds when upstream, a base image or a download changed or the published image is a week old. A native runner per architecture removes the preinstalled software of the runner, builds, runs `npm test` and pushes under the architecture tag; the job `deploy` joins both. The published tags are `latest`, `<YYYYMMDD>`, `<version>` from `package.json` and `<version>-<YYYYMMDD>`. The token comes from the secret `DOCKERHUB_TOKEN`.
 
 ### 7.2 Operation
 
@@ -376,7 +376,7 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | No authentication in the studio | Whoever reaches port 42003 uses the studio. | The README requires the authentication of the [reverse proxy](#reverse-proxy). |
 | Prompts in the log and in `/state` | Prompts reach the disk of the host. | The README names the logging driver `none`. |
 | `xformers`, `lightx2v_kernel`, `nunchaku` and the optional attention and GGUF kernels are absent on arm64. | The studio uses other attention modes and dequantises GGUF models without those kernels. | Named in the build log and in the README. |
-| Two build warnings of upstream's interface | The bundle exceeds 500 kB, and one module is imported dynamically and statically. | They come from the unchanged upstream source. |
+| Two build warnings of upstream's interface | The bundle exceeds 500kB, and one module is imported dynamically and statically. | They come from the unchanged upstream source. |
 
 ## 12. Glossary
 
@@ -386,7 +386,7 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | --- | --- |
 | <a id="build-stage"></a>Build stage | A stage of a multi-stage `Dockerfile` that compiles or installs and is not shipped. |
 | <a id="final-stage"></a>Final stage | The last stage of a multi-stage `Dockerfile`, the one the image consists of. |
-| <a id="headless"></a>Headless | Without a shell, busybox or scripting language for an attacker; here the Python of the studio is the only interpreter. |
+| <a id="headless"></a>Headless | Runtime without a shell, busybox, perl or package manager; the studio's Python runtime is the only interpreter. |
 
 ### 12.2 Logical Designations
 

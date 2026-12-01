@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.16**
+    - The README, the architecture document and the feature list use the headings, the licence reference and the published tags of the current release
+
 - 2026-11-30 **1.0.15**
     - The browser tests of the base path run with the current pytest: the test runner installs `pytest-playwright[base-url]`, whose `base_url` fixture replaces the deprecated one that pytest 9.2 turns into an error under `-W error`
 
