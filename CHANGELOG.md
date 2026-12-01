@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.20**
+    - A push never cancels a run that a person started by hand
+
 - 2026-12-01 **1.0.19**
     - A push cancels the running pipeline of an earlier commit of the same branch
 
