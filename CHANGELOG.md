@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.22**
+    - The ownership check of the end-to-end and runtime runs lists every container with its id and owner label and requires the run's owner on every line, so a container without a label counts as foreign and the stack stays; `npm run test:owned` checks it against a fake docker: a failed listing, no container, own containers, an unlabelled container, and own containers before or after an unlabelled one
+
 - 2026-12-01 **1.0.21**
     - The end-to-end and runtime runs tag the built image `mwaeckerlin/maestro` under a tag of its own before they start, and the harness and runtime images are built `FROM` that tag, so a build of another checkout that moves the shared tag does not change the image under test
 
