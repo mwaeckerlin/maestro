@@ -20,6 +20,8 @@ services:
     image: ${E2E_HARNESS_IMAGE:?run the stack through tests/run-e2e.sh}
     build:
       context: harness
+      args:
+        MAESTRO_IMAGE: ${E2E_APP_IMAGE:?run the stack through tests/run-e2e.sh}
     pull_policy: build
 
   proxy:

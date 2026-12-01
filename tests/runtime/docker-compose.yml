@@ -14,4 +14,6 @@ services:
     image: ${RUNTIME_IMAGE:?run the stack through tests/run-runtime.sh}
     build:
       context: .
+      args:
+        MAESTRO_IMAGE: ${RUNTIME_APP_IMAGE:?run the stack through tests/run-runtime.sh}
     pull_policy: build

@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.21**
+    - The end-to-end and runtime runs tag the built image `mwaeckerlin/maestro` under a tag of its own before they start, and the harness and runtime images are built `FROM` that tag, so a build of another checkout that moves the shared tag does not change the image under test
+
 - 2026-12-01 **1.0.20**
     - A push never cancels a run that a person started by hand
 
