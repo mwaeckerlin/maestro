@@ -15,6 +15,19 @@ x-labels: &labels
 
 services:
 
+  # the image under test: this build gives it the tag of the run, and the product
+  # name as well, so the pipeline publishes the image that was tested; it is
+  # built before the harness, which builds on the tag of the run, and it is not
+  # started (no GPU)
+  app:
+    labels: *labels
+    image: ${E2E_APP_IMAGE:?run the stack through tests/run-e2e.sh}
+    build:
+      context: ../..
+      tags:
+        - mwaeckerlin/maestro
+    profiles: [build]
+
   harness:
     labels: *labels
     image: ${E2E_HARNESS_IMAGE:?run the stack through tests/run-e2e.sh}

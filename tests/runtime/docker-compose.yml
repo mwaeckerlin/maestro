@@ -9,6 +9,19 @@ x-labels: &labels
   maestro.runtime-owner: ${RUNTIME_OWNER:?run the stack through tests/run-runtime.sh}
 
 services:
+  # the image under test: this build gives it the tag of the run, and the product
+  # name as well, so the pipeline publishes the image that was tested; it is
+  # built before the runtime image, which builds on the tag of the run, and it is
+  # not started (no GPU)
+  app:
+    labels: *labels
+    image: ${RUNTIME_APP_IMAGE:?run the stack through tests/run-runtime.sh}
+    build:
+      context: ../..
+      tags:
+        - mwaeckerlin/maestro
+    profiles: [build]
+
   runtime:
     labels: *labels
     image: ${RUNTIME_IMAGE:?run the stack through tests/run-runtime.sh}

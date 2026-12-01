@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Base path e2e suite: the built interface of the image behind Traefik with the
-# prefix route of the Swarm deployment, driven by Chromium. Needs the image
-# built by `npm run build`; no GPU.
+# prefix route of the Swarm deployment, driven by Chromium. Builds the image
+# under test itself, from the cache of `npm run build`; no GPU.
 # Usage: bash tests/run-e2e.sh [pytest-args...]
 set -euo pipefail
 
@@ -21,11 +21,8 @@ stack_down() { docker compose -f "$COMPOSE" down -v --remove-orphans > /dev/null
 trap 'finish maestro.e2e-owner "$E2E_OWNER" "$E2E_HARNESS_IMAGE" "$E2E_PROXY_IMAGE" "$E2E_RUNNER_IMAGE" "$E2E_APP_IMAGE"' EXIT
 owned || exit 1
 
-# the image under test: the run holds it under a tag of its own from here on, so
-# a build of another checkout that moves the shared tag does not change what runs
-docker tag mwaeckerlin/maestro "$E2E_APP_IMAGE" || { echo "FAIL  the image mwaeckerlin/maestro is not built, run npm run build"; exit 1; }
-
-echo "==> Building test stack..."
+echo "==> Building the image under test and the test stack..."
+docker compose -f "$COMPOSE" build --quiet app
 docker compose -f "$COMPOSE" build --quiet
 
 echo "==> Starting services..."

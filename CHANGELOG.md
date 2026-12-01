@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-12-01 **1.0.24**
+    - The end-to-end and runtime runs build the image under test themselves: the build of the test stack gives it the tag of the run and the product tag `mwaeckerlin/maestro` at once, the harness and runtime images are built `FROM` the tag of the run, so the image that runs is the image of that build and the pipeline publishes it; the retagging of the shared tag at the start of the run of 1.0.21 is gone
+
 - 2026-12-01 **1.0.23**
     - A failed `compose down` fails the cleanup of the end-to-end and runtime runs and their exit status: the images stay and no later command masks the failure; `npm run test:owned` covers a failed down, an unowned stack and an unreadable listing, and runs in `npm test`
 

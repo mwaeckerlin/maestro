@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runtime contract: every dependency, program and launcher function works in
-# the headless image. Needs the image built by `npm run build`; no GPU.
+# the headless image. Builds the image under test itself, from the cache of
+# `npm run build`; no GPU.
 # Usage: bash tests/run-runtime.sh
 set -euo pipefail
 
@@ -20,9 +21,6 @@ stack_down() { docker compose -f "$COMPOSE" down --remove-orphans > /dev/null 2>
 trap 'finish maestro.runtime-owner "$RUNTIME_OWNER" "$RUNTIME_IMAGE" "$RUNTIME_APP_IMAGE"' EXIT
 owned || exit 1
 
-# the image under test: the run holds it under a tag of its own from here on, so
-# a build of another checkout that moves the shared tag does not change what runs
-docker tag mwaeckerlin/maestro "$RUNTIME_APP_IMAGE" || { echo "FAIL  the image mwaeckerlin/maestro is not built, run npm run build"; exit 1; }
-
+docker compose -f "$COMPOSE" build --quiet app
 docker compose -f "$COMPOSE" build --quiet
 docker compose -f "$COMPOSE" run --rm runtime
