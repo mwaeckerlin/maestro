@@ -108,19 +108,20 @@ npm run build
 npm test
 ```
 
-`npm run build` builds the image with Docker Compose and starts over up to three times when the build fails, because a name lookup or a download that breaks off ends the whole build while the finished steps stay cached; `npm test` runs every suite. None of them needs a GPU, because the build hosts and the GitHub runners have none.
+`npm run build` builds the image with Docker Compose and starts over up to three times when the build fails, because a name lookup or a download that breaks off ends the whole build while the finished steps stay cached; `npm test` runs every suite. None of them needs a GPU, because the build hosts and the GitHub runners have none. The image contract does not build the image; it checks the image of the last `npm run build`.
 
 GitHub Actions builds the image and publishes it on Docker Hub on every push to `master`, and in an hourly check when upstream Maestro, a base image or a download changed or the image is a week old ([.github/workflows/docker.yml](.github/workflows/docker.yml), the reusable workflow of [mwaeckerlin/scratch]), natively for `linux/amd64` and `linux/arm64`. Each build is published as `latest`, as the day of the build (`20261130`), as the version of `package.json` (`1.0.15`) and as both together (`1.0.15-20261130`), so a rebuild of the same version stays addressable.
 
 `npm test` runs, and fails on any single error:
 
 1. **Docs contract** (`tests/docs-contract.sh`) — every feature has a test, no test is skipped.
-2. **Compose contract** (`tests/compose-contract.sh`): the published port takes its host address from `BIND_ADDRESS` and is on every address while it is unset.
-3. **Upstream layout contract** (`tests/upstream-contract.sh`): the helper finds `launcher_profile.js` where upstream keeps it now and where it kept it before.
-4. **Image contract** (`tests/image-contract.sh`) — no shell, no busybox, no perl in the image.
-5. **Runtime contract** (`tests/runtime/check_runtime.py`, inside the image) — the upstream Python and PyTorch builds, every requirement installed and importable, ffmpeg, gcc, git and ldconfig without a shell, and the launcher.
-6. **Start contract** (`tests/run-start.sh`) — the image started with the `docker run` above, without a GPU. Maestro needs an NVIDIA GPU to start: upstream's `app/wgp.py` calls `torch.cuda.get_device_capability()` while it is imported, and without a driver the start ends with «Found no NVIDIA driver», measured on an amd64 host without a GPU. The contract passes when the start gets through the volumes, `MAESTRO_CONFIG` and the import of the engine and stops at exactly that point.
-7. **Base path e2e** (`tests/e2e/`) — the interface of the image behind Traefik with a stripped prefix, driven by Chromium. A harness serves the real interface and answers the test requests.
+2. **Pipeline contract** (`tests/pipeline-contract.sh`): no npm script of the tests builds an image.
+3. **Compose contract** (`tests/compose-contract.sh`): the published port takes its host address from `BIND_ADDRESS` and is on every address while it is unset.
+4. **Upstream layout contract** (`tests/upstream-contract.sh`): the helper finds `launcher_profile.js` where upstream keeps it now and where it kept it before.
+5. **Image contract** (`tests/image-contract.sh`) — no shell, no busybox, no perl in the image.
+6. **Runtime contract** (`tests/runtime/check_runtime.py`, inside the image) — the upstream Python and PyTorch builds, every requirement installed and importable, ffmpeg, gcc, git and ldconfig without a shell, and the launcher.
+7. **Start contract** (`tests/run-start.sh`) — the image started with the `docker run` above, without a GPU. Maestro needs an NVIDIA GPU to start: upstream's `app/wgp.py` calls `torch.cuda.get_device_capability()` while it is imported, and without a driver the start ends with «Found no NVIDIA driver», measured on an amd64 host without a GPU. The contract passes when the start gets through the volumes, `MAESTRO_CONFIG` and the import of the engine and stops at exactly that point.
+8. **Base path e2e** (`tests/e2e/`) — the interface of the image behind Traefik with a stripped prefix, driven by Chromium. A harness serves the real interface and answers the test requests.
 
 The running Maestro server is not measured: it needs an NVIDIA GPU, and no build host or runner has one. The start contract covers the start up to the question for the GPU, the e2e suite covers the interface.
 

@@ -1,4 +1,6 @@
-# Changelog
+- 2026-12-01 **1.0.25**
+    - `npm test` no longer builds the image with `npm run build` before the image contract, which checks the image of the build; the extra build resolved the parent images again and could build the whole image a second time in the pipeline
+    - Publication diagrams show the run-specific architecture tags and explain that these staging tags remain in the registry. Runtime tags keep their existing names.
 
 - 2026-12-01 **1.0.24**
     - The end-to-end and runtime runs build the image under test themselves: the build of the test stack gives it the tag of the run and the product tag `mwaeckerlin/maestro` at once, the harness and runtime images are built `FROM` the tag of the run, so the image that runs is the image of that build and the pipeline publishes it; the retagging of the shared tag at the start of the run of 1.0.21 is gone

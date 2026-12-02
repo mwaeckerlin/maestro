@@ -87,6 +87,10 @@ Playwright with Chromium, Traefik with the route of the Swarm deployment, no GPU
 - **F9** `tests/e2e/test_base_path.py` › test_interface_at_root_without_prefix — served at the root, the script changes no URL.
 - **F9** `tests/e2e/test_base_path.py` › test_invalid_forwarded_prefix_is_ignored — a prefix header with spaces, a scheme, a double slash or markup is ignored.
 
+## Workflow contract
+
+- **F11** `tests/pipeline-contract.sh` › test_reads_built_image — no npm script named `test` or `test:*`, no pre or post script and no script they call with `npm run` builds an image, so the test step of the pipeline tests the image of its build step (regression: `npm run build` inside `test:image` built the image a second time and resolved its parent images again).
+
 ## Limitations
 
 The arm64 runner of GitHub Actions builds the arm64 image and runs every suite of `npm test` against it, the start contract included. The running server is not measured: it needs an NVIDIA GPU, and no build host or runner has one. That no request leaves the container is not measured; the runtime contract measures that HuggingFace and Gradio read their telemetry switches as off and that no Tailscale client exists.

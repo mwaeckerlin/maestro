@@ -30,3 +30,7 @@ services:
       args:
         MAESTRO_IMAGE: ${RUNTIME_APP_IMAGE:?run the stack through tests/run-runtime.sh}
     pull_policy: build
+
+networks:
+  default:
+    labels: *labels

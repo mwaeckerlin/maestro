@@ -61,3 +61,7 @@ services:
       PREFIX: /spark-test/maestro
       HARNESS_URL: http://harness:42003
     command: ["pytest", "-v", "--tb=short", "-W", "error", "-p", "no:cacheprovider"]
+
+networks:
+  default:
+    labels: *labels
