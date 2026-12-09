@@ -3,7 +3,7 @@
 - **Subject:** the image `mwaeckerlin/maestro`, which runs the [generation studio](#generation-studio) headless on a [GPU](#gpu), as the repository builds and publishes it
 - **Audience:** operators who run the image on a [GPU](#gpu) server, developers who change the image
 - **Basis:** `Dockerfile`, `app/maestro_serve.py`, `app/maestro-base-path.js`, `bin/upstream-install.py`, `bin/collect-runtime.py`, `docker-compose.yml`, `tests/`, `.github/workflows/docker.yml`, [FEATURES.md](FEATURES.md), [README.md](README.md)
-- **Date:** 2026-11-30
+- **Date:** 2026-12-09
 
 ## 1. Introduction and Goals
 
@@ -22,7 +22,7 @@ The operator comes to generate images, videos and music on his [GPU](#gpu) serve
 @startuml maestro-user-story
 hide empty description
 state "Container started" as started : [[#gpu GPU]], volumes /models,\n/output, /state, port 42003
-state "Start refused" as refused : MAESTRO_CONFIG invalid,\nor no driver of the [[#gpu GPU]]
+state "Start refused" as refused : MAESTRO_CONFIG invalid,\nan API key file unreadable or empty,\nor no driver of the [[#gpu GPU]]
 state "Engine starting" as starting : health status starting,\nup to 15 minutes
 state "Studio open" as studio : / , /classic/, /api/v1/, /docs
 state "Model downloaded" as model : first use, kept in /models
@@ -56,6 +56,8 @@ result --> studio
 | F11 | Published for `linux/amd64` and `linux/arm64`; on arm64 the pins that exist for x86_64 only are replaced or skipped. |
 | F12 | Telemetry is off and the [remote access network](#remote-access) of the launcher does not start. |
 | F13 | `HEALTHCHECK`: healthy once `/` answers; start period 15 minutes. |
+| F15 | An API key of the studio comes from a file, such as a Docker secret, named by `MAESTRO_<SETTING>_FILE`; `wgp_config.json` is readable for the service user only. |
+| F16 | Every new container on the same `/state` starts: `/etc/machine-id` links to `/state/machine-id`, which a start writes where it is missing or empty; where the id changes, Agent Access binds to the new one. |
 
 ### 1.2 Quality Goals
 
@@ -132,7 +134,7 @@ pypi --> img : packages at build time
 | --- | --- |
 | HTTP | `0.0.0.0:42003`; `/` interface, `/classic/` classic interface, `/api/v1/…` API, `/docs` API documentation |
 | Header | `X-Forwarded-Prefix`, first value, a plain path of letters, digits and `/-._~` |
-| Environment | `MAESTRO_CONFIG` (JSON object, default empty), `HF_HOME=/models/huggingface`, `TRITON_CACHE_DIR=/tmp/triton`, `HF_HUB_DISABLE_TELEMETRY=1`, `GRADIO_ANALYTICS_ENABLED=False`, `DO_NOT_TRACK=1`, `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` |
+| Environment | `MAESTRO_CONFIG` (JSON object, default empty), `MAESTRO_LLM_REMOTE_API_KEY_FILE`, `MAESTRO_OPENAI_API_KEY_FILE`, `MAESTRO_ANTHROPIC_API_KEY_FILE`, `MAESTRO_GOOGLE_API_KEY_FILE`, `MAESTRO_CIVITAI_API_KEY_FILE` (path of a key file, default unset), `HF_HOME=/models/huggingface`, `TRITON_CACHE_DIR=/tmp/triton`, `HF_HUB_DISABLE_TELEMETRY=1`, `GRADIO_ANALYTICS_ENABLED=False`, `DO_NOT_TRACK=1`, `NVIDIA_VISIBLE_DEVICES=all`, `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` |
 | Volumes | `/models`, `/output`, `/state`; `/tmp` without a mount |
 | Health | `maestro_serve.py --health`: `GET http://127.0.0.1:42003/` within 10 seconds answers 200 |
 | Build argument | `MAESTRO_SOURCE`, default `https://github.com/Blizaine/Maestro.git#main` |
@@ -143,7 +145,7 @@ pypi --> img : packages at build time
 | --- | --- | --- |
 | `bin/upstream-install.py` runs each step of upstream's `install.js` and `torch.js`, reading versions from `launcher_profile.js`, `torch.js` and `requirements.txt`. | The image follows every upstream release without a version of its own. | F1 |
 | `bin/collect-runtime.py` collects the shared libraries of every binary below `/opt/maestro` and the named programs and packages into `/runtime`, and refuses a shell. | The [final stage](#final-stage) receives the runtime closure and nothing else. | F2, F10 |
-| `app/maestro_serve.py` replaces the [desktop launcher](#desktop-launcher) as the entry point. | It does what the launcher does: port, settings, directories, without the desktop. | F4 to F9, F12 |
+| `app/maestro_serve.py` replaces the [desktop launcher](#desktop-launcher) as the entry point. | It does what the launcher does: port, settings, directories, without the desktop. | F4 to F9, F12, F15 |
 | The studio runs from a copy of its app directory in `/state`. | The studio writes into its own app directory, and the code of the image stays read-only. | F2, F7 |
 | A script before the bundle rebases root-absolute URLs, and an ASGI middleware turns `X-Forwarded-Prefix` into `root_path`. | The studio has no setting for a base path. | F9 |
 | Native build per architecture, with replacements for the x86_64-only pins on arm64. | The arm64 target is a [GPU](#gpu) system with unified memory. | F11 |
@@ -185,7 +187,7 @@ install --> final : /runtime, python, venv, src
 | Building block | Responsibility |
 | --- | --- |
 | Stage `build` | Build tools, `curl`, `git`, `python3`, `nodejs`, `npm`, `ffmpeg` and libraries from the [Linux distribution](#linux-distribution); `uv` from the [Python package manager](#python-package-manager) installer; the upstream source from `MAESTRO_SOURCE` with `ADD`; a virtual environment in `/opt/maestro/venv` with upstream's Python version in `/opt/maestro/python`. |
-| Stage `install` | `requirements`, `onnxruntime-gpu`, `hf-xet` and `pip`, `torch`, `aarch64-extras`, both optional kernel installers, `seedvc` without its `.git`, `foreign-libraries`; the interface built with `npm ci` and `npx vite build --base=./`, with `maestro-base-path.js` loaded first in `index.html`; `maestro_serve.py` added and the app compiled; the runtime closure in `/runtime`, `ldconfig` as a binary, `/runtime/tmp` with mode 1777, and `/volumes/models`, `/volumes/output`, `/volumes/state`. |
+| Stage `install` | `requirements`, `onnxruntime-gpu`, `hf-xet` and `pip`, `torch`, `aarch64-extras`, both optional kernel installers, `seedvc` without its `.git`, `foreign-libraries`; the interface built with `npm ci` and `npx vite build --base=./`, with `maestro-base-path.js` loaded first in `index.html`; `maestro_serve.py` added and the app compiled; the runtime closure in `/runtime`, `ldconfig` as a binary, `/runtime/tmp` with mode 1777, the link `/runtime/etc/machine-id` to `/state/machine-id`, and `/volumes/models`, `/volumes/output`, `/volumes/state`. |
 | [Final stage](#final-stage) | `mwaeckerlin/ubuntu-scratch` with `/runtime`, `/opt/maestro/python`, `/opt/maestro/venv` and `/opt/maestro/src` owned by root, the three volume directories owned by `somebody`, `EXPOSE 42003`, `VOLUME`, `HEALTHCHECK`, `WORKDIR /state` and the entry point `maestro_serve.py`. |
 | `bin/upstream-install.py` | One subcommand per installation step: `python-version`, `pytorch-index`, `requirements`, `onnxruntime-gpu`, `aarch64-extras`, `torch`, `seedvc`, `optional-kernels`, `foreign-libraries`. |
 | `bin/collect-runtime.py` | Copies binaries, their shared libraries, named files and the files of named packages into one directory. |
@@ -215,10 +217,16 @@ participant "engine of the studio\n(launch.py, wgp)" as studio
 eng -> serve : start as somebody in /state
 serve -> serve : SERVER_NAME=0.0.0.0, SERVER_PORT=42003
 serve -> state : copy app/ from the image,\nlink the rest
+alt /etc/machine-id gives no id
+  serve -> state : write machine-id, mode 0644
+end
+alt the id differs from machine-id.bound
+  serve -> state : remove the Agent Access binding\nof the earlier id, record the id
+end
 serve -> vols : link ckpts, loras, outputs
-alt MAESTRO_CONFIG set
+alt MAESTRO_CONFIG or a key file set
   serve -> studio : import wgp once,\nif wgp_config.json is missing
-  serve -> state : merge MAESTRO_CONFIG\ninto wgp_config.json
+  serve -> state : merge MAESTRO_CONFIG, then the keys,\ninto wgp_config.json, mode 0600
 end
 serve -> studio : run launch.py from the copy
 studio -> studio : import the engine,\nmount API, classic, interface
@@ -228,7 +236,7 @@ serve -> serve : uvicorn on 0.0.0.0:42003\nbehind ForwardedPrefix
 
 </details>
 
-The copy replaces every code file of the image in `/state/app` and keeps what the studio wrote there; a file the image ships read-only is removed before it is copied again. Invalid JSON in `MAESTRO_CONFIG`, a value that is no object, a `/state` that is not writable, or a directory where a link belongs ends the start with `[maestro-serve] configuration error: …`. Without the driver of the [GPU](#gpu) the import of the engine ends the start with «Found no NVIDIA driver».
+The copy replaces every code file of the image in `/state/app` and keeps what the studio wrote there; a file the image ships read-only is removed before it is copied again. Where `/etc/machine-id` gives no id or an empty one, the launcher writes a random id of 32 hexadecimal digits and a newline to `/state/machine-id`; an id the studio reads stays. The studio reads it through `/etc/machine-id` and binds its Agent Access settings to it in `settings/agent-access/runtime.json`. `/state/machine-id.bound` holds the id of the last start; where the id now differs, the launcher first removes `installation_binding` from `runtime.json`: that binding came from an earlier identity (the hostname and the MAC address of an earlier container, or an id the deployment no longer mounts), and the studio writes the binding of the current id itself. The content of each key file, without surrounding whitespace, becomes `services.<setting>` after the merge of `MAESTRO_CONFIG`, so the file wins. `wgp_config.json` is replaced in one step with mode 0600, and every start sets that mode again. Invalid JSON in `MAESTRO_CONFIG`, a value that is no object, a key file that is missing, unreadable or empty, a `/state` that is not writable, or a directory where a link belongs ends the start with `[maestro-serve] configuration error: …`; a message about a key file names the variable and the path, never the content. Without the driver of the [GPU](#gpu) the import of the engine ends the start with «Found no NVIDIA driver».
 
 ### 6.2 Request Below a Prefix
 
@@ -327,6 +335,8 @@ c --> st : /state
 - The service runs as `somebody`; `/opt/maestro` belongs to root and is read-only for it.
 - The studio has no authentication; every path, `/`, `/classic/`, `/api/` and `/docs`, belongs behind the authentication of the [reverse proxy](#reverse-proxy).
 - A prefix header that is no plain path is ignored.
+- An API key comes from a file the deployment mounts, such as a Docker secret, so it stands neither in the environment nor in the deployment; the launcher prints the setting it applied, never the key, and `wgp_config.json` has mode 0600.
+- The studio refuses Agent Access settings bound to another machine id. `/state` carries the machine id, so a copy of `/state` is the same installation for the studio; a deployment that binds the settings to its host mounts the host's `/etc/machine-id`. The launcher removes the binding whenever the id the studio reads differs from the id of the last start in `/state/machine-id.bound`: on a `/state` of a version before 1.0.26, whose binding came from a container that no longer exists, when a deployment starts to mount the host's id, and when an empty id file got a new id. Limitation: the state directory is the installation, so the settings are never tied to one machine; a copy of `/state` on another machine, or a `/state` that hosts with their own mounted ids share, gets a new binding at every start with a different id.
 
 ### 8.2 Privacy
 
@@ -349,6 +359,7 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | `gcc` and the C headers in the runtime | Without a compiler | `triton` compiles a C launcher for every kernel on first use. |
 | `ldconfig.real` installed as `/sbin/ldconfig` | The shell wrapper of the [Linux distribution](#linux-distribution) | The wrapper cannot run without a shell. |
 | App directory copied to `/state` at every start | Writable code in the image | The code stays read-only and an updated image brings its own version. |
+| Machine id in `/state/machine-id`, linked from `/etc/machine-id` | The host's id mounted by every deployment; one fixed id in the image | Every deployment restarts without a setting of its own, and every installation has its own id. |
 | Base path in a browser script and an ASGI middleware | A patch of the studio | The upstream source stays unchanged. |
 | arm64 replacements: `onnxruntime-gpu` latest, `decord2`, `gstaichi`, `torchcodec` from the [PyTorch package index](#pytorch-index) with `nvidia-npp` | Leave arm64 out | The arm64 [GPU](#gpu) system needs them; four upstream pins exist for x86_64 only. |
 
@@ -360,7 +371,10 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | --- | --- | --- |
 | The image is started without a [GPU](#gpu) as the README shows. | The start passes the volumes, `MAESTRO_CONFIG` and the engine import and ends with «Found no NVIDIA driver». | `tests/run-start.sh` › stops_only_at_the_missing_gpu |
 | `MAESTRO_CONFIG` is a JSON array. | The start stops and names the variable. | `tests/runtime/check_runtime.py` › launcher_rejects_invalid_maestro_config |
+| `MAESTRO_ANTHROPIC_API_KEY_FILE` names a missing, empty or unreadable file. | The start stops and names the variable and the path, never the content. | `tests/runtime/check_runtime.py` › launcher_rejects_missing_empty_or_unreadable_api_key_file |
 | A second container starts on the same `/state`. | It finds the copy the first one wrote. | `tests/run-start.sh` › state_survives_a_new_container |
+| A new container starts on a `/state` whose Agent Access settings an earlier container bound. | The studio accepts the settings with the machine id of `/state`. | `tests/runtime/check_runtime.py` › launcher_rebinds_agent_access_of_an_earlier_container |
+| A deployment starts to mount the host's machine id on a `/state` with an earlier binding, or the id file is empty. | The studio accepts the settings with the id it reads now. | `tests/runtime/check_runtime.py` › launcher_rebinds_agent_access_when_the_machine_id_changes |
 | The interface is loaded below `/spark-test/maestro`. | Every request of the page stays below the prefix. | `tests/e2e/test_base_path.py` › test_interface_mounts_below_prefix |
 | A prefix header carries a scheme or markup. | It is ignored. | `tests/e2e/test_base_path.py` › test_invalid_forwarded_prefix_is_ignored |
 | The arm64 image is inspected. | No shared library of another architecture. | `tests/runtime/check_runtime.py` › no_shared_library_of_another_architecture |

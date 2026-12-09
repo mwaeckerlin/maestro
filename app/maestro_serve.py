@@ -13,6 +13,15 @@ the image and does what Pinokio does:
   Maestro writes them to.
 - MAESTRO_CONFIG, a JSON object, is merged into wgp_config.json at every start,
   so a deployment sets any of Maestro's own settings without the interface.
+- MAESTRO_<SETTING>_FILE names a file, such as a Docker secret, that holds one
+  of Maestro's API keys; its content is set in wgp_config.json at every start,
+  after MAESTRO_CONFIG, so the key stands neither in the environment nor in the
+  deployment. wgp_config.json is readable for the service user only.
+- /state/machine-id is the machine id of the installation, which Maestro reads
+  through /etc/machine-id of the image; the launcher writes it on the first
+  start, so every new container of the installation has the same id. Where the
+  id Maestro reads changes, the launcher removes the Agent Access binding of
+  the earlier id.
 - A reverse proxy that strips a path prefix announces it in the header
   X-Forwarded-Prefix; ForwardedPrefix gives it to the application as ASGI
   root_path, which is what the classic Gradio interface builds its URLs from.
@@ -26,16 +35,36 @@ import runpy
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 # The read-only upstream source of the image: app/, ui/dist and the files
 # app/launch.py reads from its parent directory.
 SOURCE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_FILENAME = "wgp_config.json"
+# The settings in "services" of wgp_config.json that hold a credential; each is
+# read from the file MAESTRO_<SETTING>_FILE names.
+API_KEY_SETTINGS = (
+    "llm_remote_api_key",
+    "openai_api_key",
+    "anthropic_api_key",
+    "google_api_key",
+    "civitai_api_key",
+)
 # The volumes of the image; a deployment mounts whatever it wants there.
 MODEL_DIR = Path("/models")
 OUTPUT_DIR = Path("/output")
 STATE_DIR = Path("/state")
+# The machine id of the installation, in the state directory; /etc/machine-id
+# of the image links to /state/machine-id, and Maestro reads that path.
+MACHINE_ID_FILENAME = "machine-id"
+MACHINE_ID_PATH = Path("/etc/machine-id")
+# The machine id Maestro bound its Agent Access settings to at the last start,
+# in the state directory.
+BOUND_MACHINE_ID_FILENAME = "machine-id.bound"
+# Where Maestro binds its Agent Access settings to the machine id, below its
+# app directory (services/agent_access/controller.py)
+AGENT_ACCESS_RUNTIME = Path("settings", "agent-access", "runtime.json")
 # wgp parses the command line at import; launch.py hands it exactly this.
 WGP_ARGV = ["wgp.py", "--multiple-images"]
 # Inside the container the server listens on every interface; where it is
@@ -173,6 +202,33 @@ def configuration_override():
     return override
 
 
+def api_key_variable(setting):
+    return f"MAESTRO_{setting.upper()}_FILE"
+
+
+def api_keys_from_files():
+    """Read the API keys whose files the environment names, by setting.
+
+    A message names the variable and the path, never the content of the file.
+    """
+    keys = {}
+    for setting in API_KEY_SETTINGS:
+        variable = api_key_variable(setting)
+        path = os.environ.get(variable, "").strip()
+        if not path:
+            continue
+        try:
+            key = Path(path).read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise ConfigurationError(f"{variable} names {path}, which cannot be read: {error.strerror}") from None
+        except UnicodeDecodeError:
+            raise ConfigurationError(f"{variable} names {path}, which is no UTF-8 text") from None
+        if not key:
+            raise ConfigurationError(f"{variable} names {path}, which is empty")
+        keys[setting] = key
+    return keys
+
+
 def merge(configuration, override):
     """Merge override into configuration; nested objects merge key by key.
 
@@ -187,17 +243,40 @@ def merge(configuration, override):
     return configuration
 
 
-def write_configuration(app_dir, override):
-    """Merge MAESTRO_CONFIG into Maestro's own configuration file.
+def replace_text(path, text, mode):
+    """Replace path with text in one step, with exactly this mode."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    os.fchmod(descriptor, mode)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(temporary, path)
+
+
+def write_private(path, text):
+    """Replace path with text in one step, readable for the service user only.
+
+    Maestro rewrites the file in place when a setting changes, which keeps
+    the mode.
+    """
+    replace_text(path, text, 0o600)
+
+
+def write_configuration(app_dir, override, api_keys):
+    """Merge MAESTRO_CONFIG, then the API keys, into Maestro's configuration file.
 
     Maestro writes that file on its first start, tuned to the hardware it
     detects. Where it does not exist yet, one import of the engine in a
-    separate process creates it exactly that way, and the override is merged
-    on top before the server imports the engine with it.
+    separate process creates it exactly that way, and the settings are merged
+    on top before the server imports the engine with it. The API keys go in
+    last, so a key file wins over a key in MAESTRO_CONFIG.
     """
-    if not override:
-        return
     config_file = app_dir / CONFIG_FILENAME
+    if not override and not api_keys:
+        # a key entered in the interface is kept private as well
+        if config_file.is_file():
+            config_file.chmod(0o600)
+        return
     if not config_file.is_file():
         print("[maestro-serve] creating Maestro's hardware-tuned configuration", flush=True)
         subprocess.run(
@@ -206,8 +285,94 @@ def write_configuration(app_dir, override):
             check=True,
         )
     configuration = merge(json.loads(config_file.read_text(encoding="utf-8")), override)
-    config_file.write_text(json.dumps(configuration, indent=4), encoding="utf-8")
-    print(f"[maestro-serve] applied MAESTRO_CONFIG: {', '.join(sorted(override))}", flush=True)
+    if api_keys:
+        configuration = merge(configuration, {"services": dict(api_keys)})
+    write_private(config_file, json.dumps(configuration, indent=4))
+    if override:
+        print(f"[maestro-serve] applied MAESTRO_CONFIG: {', '.join(sorted(override))}", flush=True)
+    for setting in sorted(api_keys):
+        print(f"[maestro-serve] applied {api_key_variable(setting)}: services.{setting}", flush=True)
+
+
+def read_machine_id(path):
+    """The machine id in path without its newline; empty where there is none."""
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+
+
+def ensure_machine_id(app_dir, state=STATE_DIR, machine_id_path=MACHINE_ID_PATH):
+    """Give the installation a machine id, and bind Agent Access to it.
+
+    Maestro binds its Agent Access settings to the machine id it reads from
+    /etc/machine-id. The image has none of its own and links that path to
+    <state>/machine-id; without the file Maestro takes the hostname and the
+    MAC address of the container, which change with every new container, and
+    then refuses every start after the first one. An id that Maestro reads is
+    never replaced, so a deployment that mounts the machine id of its host
+    keeps it. Where Maestro reads no id or an empty one, <state>/machine-id
+    receives a random id in the format of systemd: 32 hexadecimal digits and a
+    newline.
+
+    <state>/machine-id.bound holds the id of the last start. Where the id
+    Maestro reads now differs from it, the binding of the earlier id is
+    removed, and Maestro binds the settings to the id it reads now: on the
+    first start of this image on a state directory of an earlier version, when
+    a deployment starts to mount the id of its host, and when an empty file got
+    a new id.
+    """
+    path = state / MACHINE_ID_FILENAME
+    bound = state / BOUND_MACHINE_ID_FILENAME
+    try:
+        machine_id = read_machine_id(machine_id_path)
+        if not machine_id:
+            machine_id = uuid.uuid4().hex
+            replace_text(path, machine_id + "\n", 0o644)
+            print(f"[maestro-serve] created the machine id of this installation in {path}", flush=True)
+        if read_machine_id(bound) != machine_id:
+            # before the record is written, so a start that breaks off in
+            # between removes the binding again at its next start
+            release_agent_access_binding(app_dir)
+            replace_text(bound, machine_id + "\n", 0o600)
+    except (OSError, UnicodeDecodeError) as error:
+        raise ConfigurationError(f"cannot set the machine id of this installation in {state}: {error}") from error
+
+
+def release_agent_access_binding(app_dir):
+    """Remove the binding of the Agent Access settings to an earlier identity.
+
+    Maestro stores a hash of its machine id and its app directory as
+    installation_binding in settings/agent-access/runtime.json and refuses to
+    start when the hash differs, so paired credentials do not work on another
+    machine they were copied to. This runs only where the machine id Maestro
+    reads differs from the one of the last start in the same state directory.
+    Then the binding was made for an identity of an earlier container (the
+    hostname and the MAC address an image without machine id file took, or an
+    id the deployment no longer gives); the state directory is the
+    installation, and keeping the binding would refuse every start from now
+    on. Limitation: the launcher cannot tell a copy from a new id of the same
+    installation, so the binding never ties /state to one machine: a copy on
+    another machine, or a /state that hosts with their own mounted ids share,
+    gets a new binding at every start with a different id.
+
+    Maestro writes the binding itself where the key is missing
+    (services/agent_access/state.py, RuntimeState._initialize), so the
+    launcher removes it and never computes it; every other setting stays.
+    """
+    runtime = app_dir / AGENT_ACCESS_RUNTIME
+    if not runtime.is_file():
+        return
+    try:
+        settings = json.loads(runtime.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ConfigurationError(f"{runtime} is no valid JSON: {error}") from error
+    if not isinstance(settings, dict) or "installation_binding" not in settings:
+        return
+    del settings["installation_binding"]
+    replace_text(runtime, json.dumps(settings, indent=2), runtime.stat().st_mode & 0o777)
+    print(f"[maestro-serve] removed the Agent Access binding of an earlier machine id from {runtime}; "
+          "Maestro binds it to the current machine id", flush=True)
 
 
 def main():
@@ -216,8 +381,9 @@ def main():
     # Maestro reads the address it serves on from these, as under Pinokio
     os.environ["SERVER_NAME"], os.environ["SERVER_PORT"] = HOST, str(PORT)
     app_dir = prepare_state()
+    ensure_machine_id(app_dir)
     link_directories(app_dir)
-    write_configuration(app_dir, configuration_override())
+    write_configuration(app_dir, configuration_override(), api_keys_from_files())
 
     os.chdir(app_dir)
     # Maestro imports its modules from the copy, never from the read-only source.

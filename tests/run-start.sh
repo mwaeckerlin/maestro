@@ -18,6 +18,8 @@ IMAGE="${1:-mwaeckerlin/maestro}"
 MODELS="maestro-start-models"
 OUTPUT_VOLUME="maestro-start-output"
 STATE="maestro-start-state"
+HOST_ID_STATE="maestro-start-host-id-state"
+HOST_MACHINE_ID="$(mktemp)"
 
 PASS=0
 FAIL=0
@@ -27,7 +29,8 @@ _pass() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
 _fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); echo "  FAIL  $1: $2"; }
 
 cleanup() {
-    docker volume rm -f "${MODELS}" "${OUTPUT_VOLUME}" "${STATE}" > /dev/null 2>&1 || true
+    docker volume rm -f "${MODELS}" "${OUTPUT_VOLUME}" "${STATE}" "${HOST_ID_STATE}" > /dev/null 2>&1 || true
+    rm -f "${HOST_MACHINE_ID}"
 }
 trap cleanup EXIT
 
@@ -87,6 +90,24 @@ if docker run --rm --pull=never -v "${STATE}:/state" --entrypoint /opt/maestro/v
     _pass "state_survives_a_new_container"
 else
     _fail "state_survives_a_new_container" "/state/app/launch.py missing in a new container on the same volume"
+fi
+
+# A deployment that mounts the machine id of its host at /etc/machine-id: after the
+# launcher's machine id step, Maestro still reads that id.
+echo 0123456789abcdef0123456789abcdef > "${HOST_MACHINE_ID}"
+chmod 644 "${HOST_MACHINE_ID}"
+MACHINE_ID="$(docker run --rm --pull=never -v "${HOST_ID_STATE}:/state" -v "${HOST_MACHINE_ID}:/etc/machine-id:ro" \
+    --entrypoint /opt/maestro/venv/bin/python "${IMAGE}" -c "
+import pathlib, sys
+sys.path.insert(0, '/opt/maestro/src/app')
+import maestro_serve
+maestro_serve.ensure_machine_id(pathlib.Path('/state/app'))
+print(pathlib.Path('/etc/machine-id').read_text().strip())
+" 2>&1)"
+if [[ "${MACHINE_ID}" == "0123456789abcdef0123456789abcdef" ]]; then
+    _pass "host_machine_id_mount_kept"
+else
+    _fail "host_machine_id_mount_kept" "the container reads «${MACHINE_ID}»"
 fi
 
 echo ""

@@ -88,6 +88,10 @@ RUN if [ -e /usr/sbin/ldconfig.real ]; then LDCONFIG=/usr/sbin/ldconfig.real; el
     && install -D -m 755 "${LDCONFIG}" /runtime/usr/sbin/ldconfig \
     && "${LDCONFIG}" -r /runtime
 RUN install -d -m 1777 /runtime/tmp
+# Maestro binds its Agent Access settings to /etc/machine-id; the launcher
+# writes the id of the installation into the state directory on its first
+# start, so every new container of the installation reads the same id.
+RUN ln -s /state/machine-id /runtime/etc/machine-id
 RUN install -d /volumes/models /volumes/output /volumes/state
 
 #### the final image: no shell, no package manager ####

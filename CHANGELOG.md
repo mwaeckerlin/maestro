@@ -1,3 +1,8 @@
+- 2026-12-09 **1.0.26**
+    - Maestro reads its API keys from files, such as Docker secrets: `MAESTRO_LLM_REMOTE_API_KEY_FILE`, `MAESTRO_OPENAI_API_KEY_FILE`, `MAESTRO_ANTHROPIC_API_KEY_FILE`, `MAESTRO_GOOGLE_API_KEY_FILE` and `MAESTRO_CIVITAI_API_KEY_FILE` name the file of each key, which is applied at every start after `MAESTRO_CONFIG` and wins over it, so no key needs to stand in the environment or the deployment; a missing, unreadable or empty file stops the start with the variable and the path, and the log never shows a key
+    - Maestro's settings file, which holds the API keys, is readable for the service user only
+    - Maestro restarts in a new container on the same `/state`; before, every start after the first ended with exit 1 and «Agent Access settings belong to another installation», because Maestro took the hostname and the MAC address of the container as its machine id. The image links `/etc/machine-id` to `/state/machine-id`, which the first start writes once. Whenever the id Maestro reads changes (a `/state` of an earlier version, a newly mounted machine id of the host, an empty id file), the start removes the Agent Access binding of the earlier id, and Maestro binds the settings to the current one
+
 - 2026-12-01 **1.0.25**
     - `npm test` no longer builds the image with `npm run build` before the image contract, which checks the image of the build; the extra build resolved the parent images again and could build the whole image a second time in the pipeline
     - Publication diagrams show the run-specific architecture tags and explain that these staging tags remain in the registry. Runtime tags keep their existing names.

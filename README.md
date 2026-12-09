@@ -35,6 +35,11 @@ Browse to `http://localhost:42003`. With Docker Compose, [docker-compose.yml](do
 | Variable | Default | Description |
 | --- | --- | --- |
 | `MAESTRO_CONFIG` | *(empty)* | JSON object merged into Maestro's own `wgp_config.json` at every start, nested objects key by key |
+| `MAESTRO_LLM_REMOTE_API_KEY_FILE` | *(unset)* | file with the API key of the LLM provider «Remote OpenAI-Compatible» (`services.llm_remote_api_key`) |
+| `MAESTRO_OPENAI_API_KEY_FILE` | *(unset)* | file with the OpenAI API key (`services.openai_api_key`) |
+| `MAESTRO_ANTHROPIC_API_KEY_FILE` | *(unset)* | file with the Anthropic API key (`services.anthropic_api_key`) |
+| `MAESTRO_GOOGLE_API_KEY_FILE` | *(unset)* | file with the Google API key (`services.google_api_key`) |
+| `MAESTRO_CIVITAI_API_KEY_FILE` | *(unset)* | file with the Civitai API key (`services.civitai_api_key`) |
 
 The server listens on port 42003; another port outside is the port mapping of the deployment, such as `-p 8080:42003`.
 
@@ -42,7 +47,7 @@ The server listens on port 42003; another port outside is the port mapping of th
 
 - `/models` — model weights, LoRAs (`loras/`) and the HuggingFace cache; persist it to avoid downloading models again, it holds nothing personal.
 - `/output` — every generated image, video and audio file. Collect them from here.
-- `/state` — everything else Maestro writes: settings, projects and the queue it saves after a crash, which contains prompts. As a volume it keeps projects and the saved queue across a restart; the settings of `MAESTRO_CONFIG` are applied again at every start.
+- `/state` — everything else Maestro writes: settings, projects and the queue it saves after a crash, which contains prompts. As a volume it keeps projects and the saved queue across a restart; the settings of `MAESTRO_CONFIG` and the key files are applied again at every start. `/state/machine-id` is the machine id of the installation: the first start writes it, `/etc/machine-id` of the image links to it, and Maestro binds its Agent Access settings to it, so every new container on the same `/state` starts. Where the id Maestro reads changes, for example when a deployment starts to mount the host's id, the start removes the earlier binding and Maestro binds the settings to the current id. Limitation: the settings are therefore never tied to one machine; a `/state` that hosts with their own mounted ids share gets a new binding at every start on another host. A copy of `/state` is the same installation for Maestro; to bind it to the host instead, mount the host's id with `-v /etc/machine-id:/etc/machine-id:ro`.
 
 `/tmp` needs no mount: it receives the files uploaded through the interface and the Triton cache, and every new container starts with it empty.
 
@@ -59,6 +64,26 @@ MAESTRO_CONFIG='{"profile":4,"video_profile":4,"image_profile":4,"vae_config":3,
 - `video_profile`, `image_profile` (and the legacy `profile`) — the mmgp memory profile: `1` HighRAM_HighVRAM … `4` LowRAM_LowVRAM (offloading) … `5` VerylowRAM_LowVRAM
 - `vae_config` — `0` automatic, `1` full, `2` medium tiling, `3` aggressive tiling
 - `services.auto_performance: false` — Maestro keeps these values instead of re-tuning them after an update
+
+### API keys
+
+An API key belongs in a file, such as a Docker secret, and not in `MAESTRO_CONFIG`, where it would stand in the environment and in the deployment. Each `MAESTRO_<SETTING>_FILE` of the [configuration](#configuration) names the file of one key. At every start the launcher reads the file, removes surrounding whitespace and sets the key in `wgp_config.json` after `MAESTRO_CONFIG`, so the file wins over `MAESTRO_CONFIG` and over a key entered in the interface. Example for a Swarm or Compose deployment with the secret `litellm_maestro_key`:
+
+```yaml
+services:
+  maestro:
+    image: mwaeckerlin/maestro
+    environment:
+      MAESTRO_CONFIG: '{"services":{"llm_provider":"remote","llm_remote_url":"http://litellm:4000"}}'
+      MAESTRO_LLM_REMOTE_API_KEY_FILE: /run/secrets/litellm_maestro_key
+    secrets:
+      - litellm_maestro_key
+secrets:
+  litellm_maestro_key:
+    external: true
+```
+
+A named file that is missing, unreadable or empty stops the start with `[maestro-serve] configuration error:` and the variable and path. The log names the setting that was applied, never the key. Every start sets mode 0600 on `wgp_config.json` in `/state`, readable only for `somebody`.
 
 ### Reverse proxy
 
