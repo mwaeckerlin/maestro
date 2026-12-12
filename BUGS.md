@@ -1,8 +1,20 @@
 # Bugs
 
+## B15: A queued enhancement loads the enhancement model of Settings on the configured provider
+
+Known limitation, found in coder's review of 1.0.30, there since upstream's code. With `services.enhance_llm_model_id` set, upstream's interactive enhancement runs inside `enhancement_context`, whose `captured_settings` load that model on the local provider. The queued enhancement (`_apply_deferred_prompt_enhancement`) runs outside that context, so `_ensure_llm_loaded` loads the same model id on the configured provider, a remote one included, while Maestro checks the queued request's choice as one for the local provider. Without `enhance_llm_model_id` both paths use the configured provider and model.
+
+## B14: Prompt enhancement with a model that thinks first empties the prompt
+
+Fixed in 1.0.30, found in production with a reasoning model behind LiteLLM. `POST /api/v1/llm/enhance-prompt` asked for 512 tokens and sent a remote model no thinking control, because `llm_service` drops `enable_thinking` from an OpenAI-compatible request. The model spent the 512 tokens on its thinking, the route answered 200 with an empty prompt, and the interface put the empty prompt in place of the user's. The enhancement now asks for Max tokens, 8192 by default, sends the chosen thinking level as `reasoning_effort`, ends a prompt cut at the limit in 422 `enhance.truncated` and an empty one in 502 `enhance.empty`, and the interface keeps the prompt and shows the sentence (F20).
+
+Regression: `tests/e2e/test_prompt_enhancement.py`, `test_default_enhancement_of_the_real_model_returns_a_prompt`, `test_enhancement_stopped_at_the_limit_reports_the_limit`, `test_empty_answer_reports_an_empty_prompt`, `test_empty_answer_of_the_model_keeps_the_prompt`, `test_queued_enhancement_returns_a_prompt_with_the_defaults`; `tests/runtime/check_runtime.py`, `prompt_enhancement_arguments`.
+
 ## B13: Text generation and prompt enhancement load and generate in two calls
 
-Known limitation, found in coder's second review of 1.0.28, there since upstream's code. `/api/v1/llm/generate` and the prompt enhancement call `_ensure_llm_loaded` and `llm_service.generate` one after the other, so another request can unload or replace the model in between, and the generation then fails with «LLM not loaded» or reaches another model. Only the song writers run the load and the request in one call (B11).
+Known limitation for the text generation, found in coder's second review of 1.0.28, there since upstream's code. `/api/v1/llm/generate` calls `_ensure_llm_loaded` and `llm_service.generate` one after the other, so another request can unload or replace the model in between, and the generation then fails with «LLM not loaded» or reaches another model. The song writers (B11) and, since 1.0.30, the prompt enhancement, the queued one included, run the load and the requests in one call.
+
+Regression for the prompt enhancement: `tests/e2e/test_prompt_enhancement.py`, `test_enhancement_loads_again_where_the_model_was_unloaded_before_its_request`, `test_queued_enhancement_returns_a_prompt_with_the_defaults`.
 
 ## B12: Load and Unload in Settings hang while a song is written
 

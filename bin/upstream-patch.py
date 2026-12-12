@@ -4,7 +4,7 @@
 Usage, from the root of the upstream source:
 
     upstream-patch.py launch   the API in app/launch.py
-    upstream-patch.py ui       the Write Song panel in ui/src
+    upstream-patch.py ui       the Write Song panel and the prompt enhancement settings in ui/src
 
 launch: every call that loads, calls or unloads the language model
 synchronously in an async function of launch.py, the route handlers and the
@@ -18,7 +18,13 @@ model, call maestro_song_writer.writer through in_thread instead of
 llm_service.generate, the Director's music track instead of asyncio.to_thread,
 hand it upstream's load of the model, which it runs in the same thread as the
 request, and pass its SongWriterError on; the route
-/api/v1/llm/write-song/options follows Write Song. maestro_model_gate keeps a
+/api/v1/llm/write-song/options follows Write Song. The prompt enhancement
+(_llm_enhance_prompt_payload) checks its choice with maestro_enhancer.validate
+in a worker thread, hands upstream's load of the model to
+maestro_enhancer.enhancer, which runs it in the same worker thread as the
+requests, calls it instead of llm_service.enhance_prompt and passes its errors
+on, also through upstream's interactive slot; the route
+/api/v1/llm/enhance-prompt/options follows it. maestro_model_gate keeps a
 load or unload of the language model from replacing the model while it writes;
 the load and unload of Settings (llm_load, llm_unload), which hold upstream's
 generation lock, answer 409 where they would wait for the gate.
@@ -28,9 +34,10 @@ still missing afterwards, and its readiness check finds them through
 maestro_model_files.family_files_present.
 
 ui: the Write Song panel shows the song writer settings of
-ui/src/components/Sidebar/SongWriterSettings.tsx, and writeSong and
-generateMusic of the API client send their requests with the stored choice
-through ui/src/lib/songWriter.ts.
+ui/src/components/Sidebar/SongWriterSettings.tsx, and the prompt shows the
+same settings for the prompt enhancement below its messages; writeSong,
+generateMusic and enhancePrompt of the API client send their requests with the
+stored choice through ui/src/lib/songWriter.ts.
 
 The places are found in the syntax tree of launch.py, so the patch follows
 upstream's changes to them; a step that finds no place, or more than one, stops
@@ -48,6 +55,7 @@ IN_THREAD = "_maestro_in_thread"
 IMPORTS = (
     f"from maestro_off_loop import in_thread as {IN_THREAD}",
     "import maestro_song_writer as _maestro_song_writer",
+    "import maestro_enhancer as _maestro_enhancer",
     "import maestro_model_files as _maestro_model_files",
     "import maestro_model_gate as _maestro_model_gate",
 )
@@ -87,6 +95,30 @@ def llm_write_song_options():
     return _maestro_song_writer.options(enhancement_settings(wgp.server_config.get("services", {})))
 '''
 SONG_WRITER_ERROR = "except _maestro_song_writer.SongWriterError:\n{indent}    raise\n"
+# the prompt enhancement: the choice is checked in a worker thread before the
+# model is loaded, upstream's load of the model becomes the load the enhancer
+# runs in the same worker thread as the requests, and the enhancer replaces
+# llm_service.enhance_prompt
+ENHANCER = "_llm_enhance_prompt_payload"
+ENHANCE_ROUTE = "llm_enhance_prompt"
+ENHANCE_CALL = "enhance_prompt"
+ENHANCE_CHOICE = "_maestro_enhance_choice"
+ENHANCE_LOAD = "_maestro_enhance_load"
+ENHANCE_VALIDATE = (f"{ENHANCE_CHOICE} = (await {IN_THREAD}(lambda: _maestro_enhancer.validate(body, "
+                    f"{SERVICES_SETTINGS})))\n")
+ENHANCE_WRITER = f"_maestro_enhancer.enhancer({ENHANCE_CHOICE}, load={ENHANCE_LOAD})"
+ENHANCE_OPTIONS_ROUTE = '''
+
+@api.get("/api/v1/llm/enhance-prompt/options")
+def llm_enhance_prompt_options():
+    """The language models, thinking levels and token limit the prompt enhancement offers."""
+    return _maestro_enhancer.options(enhancement_settings(wgp.server_config.get("services", {})))
+'''
+# upstream's interactive slot answers every failure with its text as detail; the
+# enhancer's errors keep their code, sentence and figures, with the slot's header
+SLOT_PASSES = ("if isinstance({error}, _maestro_song_writer.SongWriterError):\n"
+               "{indent}    {error}.headers = {{**({error}.headers or {{}}), **{headers}}}\n"
+               "{indent}    raise\n")
 # the load and unload of Settings hold upstream's generation lock; where they
 # would wait for the model gate, they answer 409 instead
 SETTINGS_CHANGES = {"llm_load": "load_model", "llm_unload": "unload_model"}
@@ -339,22 +371,32 @@ def patch_launch():
             "{loader}", edits.text((loader.value.lineno, loader.value.col_offset),
                                    (loader.value.end_lineno, loader.value.end_col_offset)))
     moved_loaders = {id(loader.value) for loader in loaders.values()}
+    enhance_loaders, enhance_call = enhancer_places(function_named(tree, ENHANCER))
+    moved_loaders |= {id(loader.value) for loader in enhance_loaders}
 
     calls = blocking_calls(trees)
     if not calls:
         fail(f"{LAUNCH} has no async function that calls the language model on the event loop")
+    enhanced = False
     for function, call in calls:
         start, end = (call.lineno, call.col_offset), (call.end_lineno, call.end_col_offset)
         if id(call) in moved_loaders:
-            # removed below; writer() loads the model in its own thread
+            # removed or replaced below; writer() and enhancer() load the model in their own thread
             continue
         if id(call.func) in written:
             # llm_service.generate(...) of a song writer: writer(...)(...) in the thread
             text = writer_calls[function.name] + edits.text((call.func.end_lineno, call.func.end_col_offset), end)
             written.discard(id(call.func))
+        elif call is enhance_call:
+            # llm_service.enhance_prompt(...): enhancer(...)(...) in the thread
+            text = ENHANCE_WRITER + edits.text((call.func.end_lineno, call.func.end_col_offset), end)
+            enhanced = True
         else:
             text = edits.text(start, end)
         edits.replace(start, end, f"(await {IN_THREAD}(lambda: {text}))")
+    if not enhanced:
+        fail(f"{ENHANCER} in {LAUNCH} no longer calls llm_service.{ENHANCE_CALL} on the event loop")
+    patch_enhancer(tree, edits, enhance_loaders, enhance_call)
     # llm_service.generate handed to asyncio.to_thread, as the Director's music
     # track does: writer(...)(...) in the pool of _maestro_in_thread, apart from
     # the default pool, where the Director's rendering holds threads for hours
@@ -421,10 +463,63 @@ def patch_launch():
     print(f"upstream-patch: {LAUNCH}: model calls in worker threads: {', '.join(moved)}", flush=True)
     print(f"upstream-patch: {LAUNCH}: song writer in {', '.join(SONG_WRITERS)}, route /api/v1/llm/write-song/options",
           flush=True)
+    print(f"upstream-patch: {LAUNCH}: prompt enhancement in {ENHANCER}, {UPSTREAM_OFF_LOOP}, "
+          "route /api/v1/llm/enhance-prompt/options", flush=True)
     print(f"upstream-patch: {LAUNCH}: family files of a model without checkpoint URLs in {MODEL_DOWNLOAD}, {MODEL_READY}",
           flush=True)
     print(f"upstream-patch: {LAUNCH}: {', '.join(SETTINGS_CHANGES)} answer 409 where they would wait for the model gate",
           flush=True)
+
+
+def enhancer_places(function):
+    """Upstream's loads of the model and its one call of llm_service.enhance_prompt in the enhancement."""
+    loaders = [node for node in ast.walk(function) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+               and call_name(node.value) == LOADER]
+    if not loaders:
+        fail(f"{ENHANCER} in {LAUNCH} no longer calls {LOADER}()")
+    calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr == ENHANCE_CALL
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == "llm_service"]
+    if len(calls) != 1:
+        fail(f"{ENHANCER} in {LAUNCH} calls llm_service.{ENHANCE_CALL} {len(calls)} times, expected once")
+    return loaders, calls[0]
+
+
+def patch_enhancer(tree, edits, loaders, call):
+    """The prompt enhancement: its choice, its load in the enhancer, its errors, its settings route and its slot."""
+    function = function_named(tree, ENHANCER)
+    # the choice is checked before the statement that loads the model
+    first = min(loaders, key=lambda node: node.lineno)
+    statement = next(node for node in function.body if node.lineno <= first.lineno <= node.end_lineno)
+    edits.insert_line(statement.lineno, indentation(edits.lines, statement.lineno) + ENHANCE_VALIDATE)
+    # each load becomes the load the enhancer runs, with upstream's arguments
+    for loader in loaders:
+        start, end = (loader.value.lineno, loader.value.col_offset), (loader.value.end_lineno, loader.value.end_col_offset)
+        edits.replace(start, end, f"{ENHANCE_LOAD} = lambda: {edits.text(start, end)}")
+    # the enhancer's errors reach the browser with their code
+    tries = [node for node in ast.walk(function) if isinstance(node, ast.Try)
+             and any(call in ast.walk(statement) for statement in node.body)]
+    if len(tries) != 1 or not tries[0].handlers:
+        fail(f"{ENHANCER} in {LAUNCH} no longer calls llm_service.{ENHANCE_CALL} inside exactly one try with an except")
+    handler = tries[0].handlers[0]
+    indent = indentation(edits.lines, handler.lineno)
+    edits.insert_line(handler.lineno, indent + SONG_WRITER_ERROR.format(indent=indent))
+    edits.insert_line(function_named(tree, ENHANCE_ROUTE).end_lineno + 1, ENHANCE_OPTIONS_ROUTE)
+
+    # upstream's slot answers a failure with its text: the enhancer's error passes as it is
+    slot = function_named(tree, UPSTREAM_OFF_LOOP)
+    raises = [(handler, node) for handler in ast.walk(slot) if isinstance(handler, ast.ExceptHandler) and handler.name
+              for node in handler.body if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+              and call_name(node.exc) == "HTTPException" and any(keyword.arg == "headers" for keyword in node.exc.keywords)]
+    if len(raises) != 1:
+        fail(f"{UPSTREAM_OFF_LOOP} in {LAUNCH} raises an HTTPException with headers in {len(raises)} except blocks, "
+             "expected one")
+    handler, raised = raises[0]
+    headers = next(keyword.value for keyword in raised.exc.keywords if keyword.arg == "headers")
+    indent = indentation(edits.lines, raised.lineno)
+    edits.insert_line(raised.lineno, indent + SLOT_PASSES.format(
+        error=handler.name, indent=indent,
+        headers=edits.text((headers.lineno, headers.col_offset), (headers.end_lineno, headers.end_col_offset))))
 
 
 def patch_family_downloads(tree, edits):
@@ -465,7 +560,7 @@ UI_EDITS = {
     "ui/src/api/client.ts": (
         ("import { getJson } from './readRequest'\n",
          "import { getJson } from './readRequest'\n"
-         "import { requestDirectorMusic, requestSong, type SongWriteParams } from '../lib/songWriter'\n"),
+         "import { requestDirectorMusic, requestEnhancement, requestSong, type SongWriteParams } from '../lib/songWriter'\n"),
         ("""export async function writeSong(params: {
   description: string
   instrumental?: boolean
@@ -506,6 +601,46 @@ UI_EDITS = {
          """}): Promise<{ audio_path: string; filename: string; style: string; lyrics: string; job_id?: string | null }> {
   return requestDirectorMusic(`${BASE}/api/v1/director/generate-music`, params)
 }
+"""),
+        # api.enhancePrompt sends the stored choice of the prompt enhancement
+        ("""  const res = await fetch(`${BASE}/api/v1/llm/enhance-prompt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Enhancement failed' }))
+    throw Object.assign(new Error(err.detail || 'Enhancement failed'), {
+      draft_history_id: res.headers.get('X-Maestro-Draft-History') || undefined,
+    })
+  }
+  return res.json()
+}
+""",
+         """  return requestEnhancement(`${BASE}/api/v1/llm/enhance-prompt`, params)
+}
+"""),
+    ),
+    "ui/src/components/Sidebar/PromptInput.tsx": (
+        ("import { SidebarMenu } from './SidebarMenu'\n",
+         "import { SidebarMenu } from './SidebarMenu'\n"
+         "import { SongWriterSettings, useSongWriter } from './SongWriterSettings'\n"
+         "import { PROMPT_ENHANCER } from '../../lib/songWriter'\n"),
+        ("  const promptEnhanceError = useStore(s => s.promptEnhanceError)\n",
+         "  const promptEnhanceError = useStore(s => s.promptEnhanceError)\n"
+         "  const enhancer = useSongWriter(PROMPT_ENHANCER)\n"),
+        # the settings of the prompt enhancement, below its messages
+        ("""          {promptEnhanceError}
+        </div>
+      )}
+""",
+         """          {promptEnhanceError}
+        </div>
+      )}
+      <details className="mb-1.5 text-[10px] text-text-muted">
+        <summary className="cursor-pointer">Prompt enhancement settings</summary>
+        <div className="mt-1.5"><SongWriterSettings writer={enhancer} /></div>
+      </details>
 """),
     ),
     "ui/src/components/Sidebar/MusicControls.tsx": (

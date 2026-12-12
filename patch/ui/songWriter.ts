@@ -1,12 +1,40 @@
-// The writer of Write Song: the choice of model, thinking and token limit, kept
-// in the browser like the speech writer's, and the requests of both song
-// writers, Studio's Write Song and the Director's music track, with their errors.
+// The writers with a choice of model, thinking and token limit, kept in the
+// browser like the speech writer's: Write Song, whose requests serve both song
+// writers, Studio's Write Song and the Director's music track, and the prompt
+// enhancement beside the prompt; their requests and their errors.
 
-const KEY = 'maestro_song_writer'
-const OPTIONS_URL = '/api/v1/llm/write-song/options'
 // Writing has no limit of its own here: the server ends a model that does not
-// answer within its read timeout with song_writer.timeout.
+// answer within its read timeout with <writer>.timeout.
 const OPTIONS_TIMEOUT_MS = 10_000
+
+// What differs between the writers: where the choice is kept, where the
+// server's offer comes from, and the words of the settings.
+export interface WriterKind {
+  key: string
+  optionsUrl: string
+  legend: string
+  name: string
+  optionsFailed: string
+  hint: string
+}
+
+export const SONG_WRITER: WriterKind = {
+  key: 'maestro_song_writer',
+  optionsUrl: '/api/v1/llm/write-song/options',
+  legend: 'Song writer',
+  name: 'the song writer',
+  optionsFailed: 'The song writer settings did not load',
+  hint: 'Max tokens limits thinking and the song together, and the model divides them. A song needs about 1024 tokens, so more thinking needs a higher limit and more time.',
+}
+
+export const PROMPT_ENHANCER: WriterKind = {
+  key: 'maestro_prompt_enhancer',
+  optionsUrl: '/api/v1/llm/enhance-prompt/options',
+  legend: 'Prompt enhancement',
+  name: 'the prompt enhancement',
+  optionsFailed: 'The prompt enhancement settings did not load',
+  hint: 'Max tokens limits thinking and the prompt together, and the model divides them. More thinking needs a higher limit and more time. Left empty, a request the studio gives more tokens, such as for speech, keeps them.',
+}
 
 export const REASONING_LABELS: Record<string, string> = {
   default: "Model's default",
@@ -50,13 +78,13 @@ export function songWriterChoice(value: unknown): SongWriterChoice {
   }
 }
 
-export function loadSongWriterChoice(): SongWriterChoice {
-  try { return songWriterChoice(JSON.parse(localStorage.getItem(KEY) || '{}')) }
+export function loadSongWriterChoice(kind: WriterKind = SONG_WRITER): SongWriterChoice {
+  try { return songWriterChoice(JSON.parse(localStorage.getItem(kind.key) || '{}')) }
   catch { return songWriterChoice({}) }
 }
 
-export function saveSongWriterChoice(choice: SongWriterChoice) {
-  try { localStorage.setItem(KEY, JSON.stringify(songWriterChoice(choice))) }
+export function saveSongWriterChoice(choice: SongWriterChoice, kind: WriterKind = SONG_WRITER) {
+  try { localStorage.setItem(kind.key, JSON.stringify(songWriterChoice(choice))) }
   catch { /* Browser storage can be unavailable. Keep the current form usable. */ }
 }
 
@@ -93,14 +121,20 @@ export function songWriterErrorDetail(error: unknown): string | null {
     .map(([name, value]) => `${name}: ${Array.isArray(value) ? value.join(', ') : String(value)}`)].join('\n')
 }
 
+// The server's sentence for its own errors, or null for any other answer.
+function codedError(body: { detail?: unknown } | null, status: number, failed: string): SongWriterError | null {
+  const detail = body?.detail
+  if (!detail || typeof detail !== 'object' || typeof (detail as Params).code !== 'string') return null
+  const { code, message, params } = detail as { code: string; message?: string; params?: Params }
+  return new SongWriterError(message || failed, code, params ?? {}, status)
+}
+
 // The server's sentence for its own errors, the status and text for any other answer.
 async function responseError(response: Response, failed: string): Promise<Error> {
   const body = await response.json().catch(() => null) as { detail?: unknown } | null
+  const coded = codedError(body, response.status, failed)
+  if (coded) return coded
   const detail = body?.detail
-  if (detail && typeof detail === 'object' && typeof (detail as Params).code === 'string') {
-    const { code, message, params } = detail as { code: string; message?: string; params?: Params }
-    return new SongWriterError(message || failed, code, params ?? {}, response.status)
-  }
   const text = typeof detail === 'string' && detail ? detail : `Maestro answered with HTTP ${response.status}.`
   return new SongWriterError(`${failed}: ${text}`, 'http', { status: response.status }, response.status)
 }
@@ -117,25 +151,29 @@ async function request(url: string, init: RequestInit, timeoutMs?: number): Prom
   }
 }
 
-let optionsRequest: Promise<SongWriterOptions> | null = null
+const optionsRequests = new Map<string, Promise<SongWriterOptions>>()
 
-// One request per page for the panel and both song writers; a failed one is asked again.
-export function getSongWriterOptions(): Promise<SongWriterOptions> {
-  optionsRequest ??= (async () => {
-    const response = await request(OPTIONS_URL, {}, OPTIONS_TIMEOUT_MS)
-    if (!response.ok) throw await responseError(response, 'The song writer settings did not load')
-    return response.json() as Promise<SongWriterOptions>
-  })().catch(error => {
-    optionsRequest = null
-    throw error
-  })
+// One request per page and writer for its settings and its requests; a failed one is asked again.
+export function getSongWriterOptions(kind: WriterKind = SONG_WRITER): Promise<SongWriterOptions> {
+  let optionsRequest = optionsRequests.get(kind.key)
+  if (!optionsRequest) {
+    optionsRequest = (async () => {
+      const response = await request(kind.optionsUrl, {}, OPTIONS_TIMEOUT_MS)
+      if (!response.ok) throw await responseError(response, kind.optionsFailed)
+      return response.json() as Promise<SongWriterOptions>
+    })().catch(error => {
+      optionsRequests.delete(kind.key)
+      throw error
+    })
+    optionsRequests.set(kind.key, optionsRequest)
+  }
   return optionsRequest
 }
 
-// The choice a song request carries: the stored one, checked against the server's offer where it loads.
-export async function storedSongWriterRequest(): Promise<SongWriterChoice> {
-  const choice = loadSongWriterChoice()
-  try { return songWriterRequest(choice, await getSongWriterOptions()) }
+// The choice a request carries: the stored one, checked against the server's offer where it loads.
+export async function storedSongWriterRequest(kind: WriterKind = SONG_WRITER): Promise<SongWriterChoice> {
+  const choice = loadSongWriterChoice(kind)
+  try { return songWriterRequest(choice, await getSongWriterOptions(kind)) }
   catch { return songWriterChoice(choice) }
 }
 
@@ -155,4 +193,26 @@ export function requestSong(url: string, params: SongWriteParams): Promise<{ sty
 
 export function requestDirectorMusic<T>(url: string, params: object): Promise<T> {
   return postWithChoice(url, params, 'Music generation failed')
+}
+
+// The prompt enhancement with the stored choice. Max tokens goes only where the
+// user entered it: without it, a request the studio gives more tokens, such as
+// the speech writer's, keeps them. Its error carries the server's sentence,
+// which the studio shows after «Prompt enhancement failed:», and the writer's
+// draft history, as upstream's request does.
+export async function requestEnhancement<T>(url: string, params: object): Promise<T> {
+  const choice = { ...await storedSongWriterRequest(PROMPT_ENHANCER), max_tokens: loadSongWriterChoice(PROMPT_ENHANCER).max_tokens }
+  const response = await request(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...choice, ...params }),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: unknown } | null
+    const detail = body?.detail
+    const error = codedError(body, response.status, 'Enhancement failed')
+      ?? new Error(typeof detail === 'string' && detail ? detail : 'Enhancement failed')
+    throw Object.assign(error, { draft_history_id: response.headers.get('X-Maestro-Draft-History') || undefined })
+  }
+  return response.json() as Promise<T>
 }

@@ -374,9 +374,10 @@ def _():
         and any(call in reaching and call not in asynchronous for call in own_calls("launch", node))
     })
     assert not on_loop, f"async functions call the language model on the event loop: {', '.join(on_loop)}"
-    # both song writers, the text generation and the job submission reach the
-    # model, each through _maestro_in_thread
-    for name in ("llm_write_song", "director_generate_music", "llm_generate", "_prepare_generation_submission"):
+    # both song writers, the prompt enhancement, the text generation and the
+    # job submission reach the model, each through _maestro_in_thread
+    for name in ("llm_write_song", "director_generate_music", "_llm_enhance_prompt_payload", "llm_generate",
+                 "_prepare_generation_submission"):
         function = functions[("launch", name)]
         assert set(own_calls("launch", function, everywhere=True)) & reaching, f"{name} no longer calls the language model"
         threads = [node for node in ast.walk(function)
@@ -455,6 +456,61 @@ def _():
     # a level the model does not have: thinking on at the model's own level
     assert arguments("local", "medium", {"reasoning_efforts": {"low", "high"}}) == (
         {**split, "enable_thinking": True, "reasoning_effort": None}, {})
+
+
+@check("prompt_enhancement_arguments")
+def _():
+    # What each request of the prompt enhancement passes to llm_service.generate
+    # and the provider, with Max tokens 8192 and upstream's answer length 512:
+    # upstream's enable_thinking False becomes None at the model's own thinking
+    # of a remote model, its True stays, a JSON schema and a local model whose
+    # thinking upstream turns off get the whole limit, and without a Max tokens
+    # of the user a request upstream gives more keeps upstream's total.
+    from types import SimpleNamespace
+
+    import maestro_enhancer as enhancer
+    import maestro_song_writer as writer
+
+    def arguments(provider, reasoning, limited=True, max_tokens=8192, **kwargs):
+        service = SimpleNamespace(_active_registry_entry=lambda: {}, _QWEN_REASONING_EFFORTS=frozenset({"low", "medium", "xhigh"}))
+        choice = writer.Choice(provider, "chat", reasoning, max_tokens, 1, False)
+        values, fields, _ = enhancer._arguments(choice, limited, kwargs, 256, service)
+        return values, fields
+
+    prompt = {"prompt": "a fox in the snow", "max_new_tokens": 512}
+    split = {**prompt, "thinking_budget": 7680}
+    for provider in ("remote", "openai", "anthropic"):
+        # regression: thinking_budget 0 and 512 tokens, which the thinking used up
+        assert arguments(provider, "default", **prompt, enable_thinking=False, thinking_budget=0) == (
+            {**split, "enable_thinking": None}, {}), provider
+        # the speech writer asks with thinking on: True stays
+        assert arguments(provider, "default", **prompt, enable_thinking=True, thinking_budget=16384) == (
+            {**split, "enable_thinking": True}, {}), provider
+        assert arguments(provider, "default", **prompt) == (split, {}), provider
+    whole = {**prompt, "max_new_tokens": 8192, "thinking_budget": 0, "enable_thinking": False}
+    assert arguments("remote", "off", **prompt, enable_thinking=False) == (whole, {"reasoning_effort": "none"})
+    assert arguments("remote", "high", **prompt, enable_thinking=False) == (
+        {**split, "enable_thinking": None}, {"reasoning_effort": "high"})
+    # llm_service turns thinking off for a JSON schema: the whole limit for the answer
+    schema = {"type": "object"}
+    assert arguments("remote", "default", **prompt, json_schema=schema, enable_thinking=False) == (
+        {**whole, "json_schema": schema}, {})
+    # a local model keeps upstream's False with the whole limit, and thinks by default otherwise
+    assert arguments("local", "default", **prompt, enable_thinking=False) == (whole, {})
+    assert arguments("local", "default", **prompt) == (split, {})
+    # Max tokens below upstream's answer length: the whole limit for the answer
+    assert arguments("remote", "default", max_tokens=100, **prompt) == (
+        {**prompt, "max_new_tokens": 100, "thinking_budget": 0}, {})
+    # without a Max tokens of the user: the speech writer's 2048 plus 16384 of thinking stay,
+    # a budget upstream turns off does not count, and a smaller total gets the default
+    speech = {"prompt": "a radio play", "max_new_tokens": 2048}
+    assert arguments("remote", "default", limited=False, **speech, enable_thinking=True, thinking_budget=16384) == (
+        {**speech, "thinking_budget": 16384, "enable_thinking": True}, {})
+    assert arguments("remote", "default", limited=False, **prompt, enable_thinking=False, thinking_budget=4096) == (
+        {**split, "enable_thinking": None}, {})
+    # with a Max tokens of the user, the speech writer gets that limit
+    assert arguments("remote", "default", **speech, enable_thinking=True, thinking_budget=16384) == (
+        {**speech, "thinking_budget": 6144, "enable_thinking": True}, {})
 
 
 @check("anthropic_song_stopped_at_the_limit_is_truncated")

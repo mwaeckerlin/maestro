@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Base path e2e suite: the built interface of the image behind Traefik with the
-# prefix route of the Swarm deployment, driven by Chromium, and Write Song
-# against LiteLLM with qwen3:0.6b on the CPU. Builds the image under test
-# itself, from the cache of `npm run build`; no GPU.
+# prefix route of the Swarm deployment, driven by Chromium, and Write Song and
+# the prompt enhancement against LiteLLM with qwen3:0.6b on the CPU. Builds the
+# image under test itself, from the cache of `npm run build`, unless E2E_IMAGE
+# names it; no GPU. Arguments go to pytest, such as the test files of a part of
+# the suite; without them every test runs.
 # Usage: bash tests/run-e2e.sh [pytest-args...]
 set -euo pipefail
 
@@ -22,8 +24,16 @@ stack_down() { docker compose -f "$COMPOSE" down -v --remove-orphans > /dev/null
 trap 'finish maestro.e2e-owner "$E2E_OWNER" "$E2E_HARNESS_IMAGE" "$E2E_PROXY_IMAGE" "$E2E_RUNNER_IMAGE" "$E2E_APP_IMAGE" "$E2E_FAKE_LLM_IMAGE" "$E2E_LITELLM_IMAGE" "$E2E_OLLAMA_IMAGE"' EXIT
 owned || exit 1
 
-echo "==> Building the image under test and the test stack..."
-docker compose -f "$COMPOSE" build --quiet app
+# E2E_IMAGE names an image that is already built, such as the image the pipeline
+# pushed and pulled for a test job; the run tests it under the tag of the run,
+# and the cleanup removes only that tag. Without it the run builds the image.
+if [[ -n "${E2E_IMAGE:-}" ]]; then
+    echo "==> Testing ${E2E_IMAGE}, building the test stack..."
+    docker tag "$E2E_IMAGE" "$E2E_APP_IMAGE"
+else
+    echo "==> Building the image under test and the test stack..."
+    docker compose -f "$COMPOSE" build --quiet app
+fi
 docker compose -f "$COMPOSE" build --quiet
 
 echo "==> Starting services..."
@@ -31,7 +41,7 @@ docker compose -f "$COMPOSE" up -d --remove-orphans harness proxy
 
 echo "==> Running tests..."
 EXIT=0
-docker compose -f "$COMPOSE" run --rm test-runner "$@" || EXIT=$?
+docker compose -f "$COMPOSE" run --rm test-runner pytest "$@" || EXIT=$?
 
 if [[ $EXIT -ne 0 ]]; then
     echo "==> Collecting logs on failure..."

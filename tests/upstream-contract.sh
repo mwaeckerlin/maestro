@@ -97,9 +97,14 @@ def unload_model():
 
 def generate(prompt, max_new_tokens=256):
     return prompt
+
+
+def enhance_prompt(prompt, max_new_tokens=200):
+    return generate(prompt=prompt, max_new_tokens=max_new_tokens)
 PYTHON
 cat > "${SAMPLE}/app/launch.py" << 'PYTHON'
 import asyncio
+from functools import wraps
 from fastapi import FastAPI, HTTPException, Request
 api = FastAPI()
 
@@ -153,6 +158,36 @@ async def director_generate_music(request: Request):
     return {"raw": raw}
 
 
+def _interactive_enhancement_slot(function):
+    @wraps(function)
+    async def wrapped(request: Request):
+        try:
+            return await function(request)
+        except Exception as error:
+            raise HTTPException(500, detail=str(error), headers={"X-Maestro-Draft-History": "1"}) from error
+    return wrapped
+
+
+async def _llm_enhance_prompt_payload(body):
+    from services import llm_service
+    enhance_model = body.get("enhance_model")
+    if enhance_model:
+        _ensure_llm_loaded(model_id=enhance_model)
+    else:
+        _ensure_llm_loaded()
+    try:
+        result = llm_service.enhance_prompt(prompt=body["prompt"], max_new_tokens=body.get("max_new_tokens", 512))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"enhanced": result}
+
+
+@api.post("/api/v1/llm/enhance-prompt")
+@_interactive_enhancement_slot
+async def llm_enhance_prompt(request: Request):
+    return await _llm_enhance_prompt_payload(await request.json())
+
+
 @api.post("/api/v1/llm/load")
 async def llm_load(request: Request):
     from services import llm_service
@@ -202,7 +237,10 @@ cp -r "${SAMPLE}/app" "${SOURCE}/app-original"
 # call maestro_song_writer through _maestro_in_thread, the Director's music
 # track instead of asyncio.to_thread, hand it upstream's load of the model,
 # which no longer runs on its own, and pass its errors on, and Write Song gets
-# its settings route; the load and unload of Settings answer 409 instead of
+# its settings route; the prompt enhancement checks its choice in a worker
+# thread before the load, hands its loads to maestro_enhancer, which replaces
+# llm_service.enhance_prompt in a worker thread, passes its errors on, also
+# through upstream's interactive slot, and gets its settings route; the load and unload of Settings answer 409 instead of
 # waiting for the model gate; a model without checkpoint URLs downloads the files of its family
 # handler, which then decide whether it is downloaded, and a download that
 # leaves files missing names them
@@ -214,12 +252,14 @@ for line in open(sys.argv[1], encoding="utf-8"):
         print(line.strip())
 PYTHON
 )
-expected='upstream-patch: app/launch.py: model calls in worker threads: _plan, llm_write_song, director_generate_music, submit_job
+expected='upstream-patch: app/launch.py: model calls in worker threads: _plan, llm_write_song, director_generate_music, _llm_enhance_prompt_payload, submit_job
 upstream-patch: app/launch.py: song writer in llm_write_song, director_generate_music, route /api/v1/llm/write-song/options
+upstream-patch: app/launch.py: prompt enhancement in _llm_enhance_prompt_payload, _interactive_enhancement_slot, route /api/v1/llm/enhance-prompt/options
 upstream-patch: app/launch.py: family files of a model without checkpoint URLs in _download_model_files, _check_model_downloaded
 upstream-patch: app/launch.py: llm_load, llm_unload answer 409 where they would wait for the model gate
 from maestro_off_loop import in_thread as _maestro_in_thread
 import maestro_song_writer as _maestro_song_writer
+import maestro_enhancer as _maestro_enhancer
 import maestro_model_files as _maestro_model_files
 import maestro_model_gate as _maestro_model_gate
 return (await _maestro_in_thread(lambda: llm_service.generate(prompt=body["prompt"])))
@@ -230,6 +270,13 @@ return _maestro_song_writer.options(enhancement_settings(wgp.server_config.get("
 _maestro_song_choice = (await _maestro_in_thread(lambda: _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))))
 raw = await _maestro_in_thread(lambda: _maestro_song_writer.writer(_maestro_song_choice, _parse_song_output, load=lambda: _ensure_llm_loaded())(prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024)))
 except _maestro_song_writer.SongWriterError:
+if isinstance(error, _maestro_song_writer.SongWriterError):
+_maestro_enhance_choice = (await _maestro_in_thread(lambda: _maestro_enhancer.validate(body, enhancement_settings(wgp.server_config.get("services", {})))))
+_maestro_enhance_load = lambda: _ensure_llm_loaded(model_id=enhance_model)
+_maestro_enhance_load = lambda: _ensure_llm_loaded()
+result = (await _maestro_in_thread(lambda: _maestro_enhancer.enhancer(_maestro_enhance_choice, load=_maestro_enhance_load)(prompt=body["prompt"], max_new_tokens=body.get("max_new_tokens", 512))))
+except _maestro_song_writer.SongWriterError:
+return _maestro_enhancer.options(enhancement_settings(wgp.server_config.get("services", {})))
 _maestro_model_gate.unless_used(llm_service.load_model)()
 _maestro_model_gate.unless_used(llm_service.unload_model)()
 (await _maestro_in_thread(lambda: llm_service.unload_model()))

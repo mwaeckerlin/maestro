@@ -5,7 +5,8 @@
 #   fake-llm    -> the remote language model address of the song writer: a
 #                  relay to LiteLLM, the same relay with a slow list of models,
 #                  and a model that answers without sections (tests/e2e/fake-llm)
-#   litellm     -> LiteLLM with the models chat and chat-large
+#   litellm     -> LiteLLM with the models chat and chat-large through its
+#                  openai provider, and ollama-chat through ollama_chat
 #                  (tests/e2e/litellm)
 #   ollama      -> qwen3:0.6b on the CPU behind LiteLLM (tests/e2e/ollama)
 #   proxy       -> Traefik with the route of the Swarm deployment:
@@ -25,7 +26,8 @@ services:
   # the image under test: this build gives it the tag of the run, and the product
   # name as well, so the pipeline publishes the image that was tested; it is
   # built before the harness, which builds on the tag of the run, and it is not
-  # started (no GPU)
+  # started (no GPU); with E2E_IMAGE, tests/run-e2e.sh tags that image with the
+  # tag of the run instead of building this service
   app:
     labels: *labels
     image: ${E2E_APP_IMAGE:?run the stack through tests/run-e2e.sh}
@@ -117,8 +119,9 @@ services:
       FAKE_LLM_URL: http://fake-llm:8000
       LITELLM_URL: http://litellm:4000
       LITELLM_KEY: *llm-key
-    # -rP prints what passed tests wrote: the thinking measured on the real model
-    command: ["pytest", "-v", "-rP", "--tb=short", "-W", "error", "-p", "no:cacheprovider"]
+    # the options of pytest stand in pytest.ini; tests/run-e2e.sh adds the
+    # files of a part of the suite
+    command: ["pytest"]
 
 networks:
   default:

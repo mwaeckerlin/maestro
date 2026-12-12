@@ -9,11 +9,12 @@ base path tests make, plus the start requests after which the interface
 enables its controls. It stands in for the Maestro backend only.
 
 Write Song runs the image's own code: the harness takes both song writers,
-Write Song and the Director's music track, the text generation route and their
-helpers out of the image's launch.py and runs them with the real
-services.llm_service against the remote provider of SERVICES: LiteLLM with
-qwen3:0.6b, through the relay of the stack's fake-llm. Only wgp, the engine,
-and the music rendering of services.director_pipeline are replaced.
+Write Song and the Director's music track, the text generation route, the
+prompt enhancement route with upstream's interactive slot, and their helpers
+out of the image's launch.py and runs them with the real services.llm_service
+against the remote provider of SERVICES: LiteLLM with qwen3:0.6b, through the
+relay of the stack's fake-llm. Only wgp, the engine, the job list, and the
+music rendering of services.director_pipeline are replaced.
 """
 import ast
 import asyncio
@@ -22,7 +23,13 @@ import math
 import os
 import re
 import sys
+import tempfile
+import threading
+import time
 import types
+import uuid
+from functools import wraps
+from pathlib import Path
 
 sys.path.insert(0, "/opt/maestro/src/app")
 
@@ -34,7 +41,10 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
 
 from maestro_serve import HOST, PORT, ForwardedPrefix  # noqa: E402
 from services import llm_service  # noqa: E402
-from services.studio_enhancement import current_settings as enhancement_settings  # noqa: E402
+from services.studio_enhancement import (  # noqa: E402
+    captured_settings, current_settings as enhancement_settings, enhancement_context, enhancement_warnings,
+    record_review_warning,
+)
 
 LAUNCH = "/opt/maestro/src/app/launch.py"
 # what the song writers of launch.py need from their module
@@ -49,6 +59,19 @@ SONG_WRITER_FUNCTIONS = {
 }
 # the route of the song writer settings, which only the patched launch.py has
 SONG_WRITER_OPTIONAL = {"llm_write_song_options"}
+# the prompt enhancement route, with upstream's slot that keeps it off a running
+# generation, and the route of its settings, which only the patched launch.py has
+ENHANCEMENT_CONSTANTS = {"_PUBLIC_LLM_PROVIDERS", "_DEFAULT_LLM_REPO"}
+ENHANCEMENT_FUNCTIONS = {
+    "_interactive_enhancement_slot", "_guard_interactive_llm_against_generation", "_enhancement_settings_snapshot",
+    "_active_lora_hint", "_llm_enhance_prompt_payload", "llm_enhance_prompt",
+    # the enhancement of a queued job once its turn on the GPU comes
+    "_apply_deferred_prompt_enhancement",
+}
+ENHANCEMENT_OPTIONAL = {"llm_enhance_prompt_options"}
+CONSTANTS = SONG_WRITER_CONSTANTS | ENHANCEMENT_CONSTANTS
+FUNCTIONS = SONG_WRITER_FUNCTIONS | ENHANCEMENT_FUNCTIONS
+OPTIONAL = SONG_WRITER_OPTIONAL | ENHANCEMENT_OPTIONAL
 # the services settings of Maestro: the remote provider is LiteLLM behind the
 # relay of fake-llm, with the synthetic key; a test that needs the fake model
 # itself sets llm_remote_url to FAKE_MODEL_URL
@@ -81,11 +104,19 @@ WGP = types.SimpleNamespace(
     # every music model is known, with its name as architecture
     get_model_def=lambda model_type: {"architecture": model_type},
     get_default_settings=lambda model_type: {},
+    # no diffusion model is loaded, which the enhancement slot would release
+    wan_model=None, offloadobj=None, release_model=lambda: None,
 )
+# upstream's generation lock, which a test holds as a running generation does
+GENERATION_LOCK = threading.Lock()
+# whether the test holds it; an enhancement in the slot holds it as well
+HELD_BY_TEST = threading.Event()
+# the enhancement slot keeps the writer's drafts below this directory
+APP_DIR = tempfile.mkdtemp(prefix="maestro-e2e-")
 # what the song writers did, for the tests to read: the model loads, the
 # Director's rendered tracks, and the read timeout of the provider requests;
-# unload_after_load unloads the model once, right after the next load
-observed = {"loads": [], "tracks": [], "read_timeout": None, "unload_after_load": False}
+# unload_after_load unloads the model right after each of the next that many loads
+observed = {"loads": [], "tracks": [], "read_timeout": None, "unload_after_load": 0}
 
 
 def counted_load(load):
@@ -96,7 +127,7 @@ def counted_load(load):
             # in the loading thread, right after the load: the song finds the
             # model unloaded at its request, as where a job of the GPU unloaded
             # it between the song's load and its request
-            observed["unload_after_load"] = False
+            observed["unload_after_load"] -= 1
             llm_service.unload_model()
         return loaded
     return load_model
@@ -170,10 +201,11 @@ def get_observed():
 
 @api.put("/api/v1/e2e/observed")
 async def reset_observed(request: Request):
-    # forgets the loads and tracks; {"read_timeout": seconds or null, "unload_after_load": true or false}
+    # forgets the loads and tracks; {"read_timeout": seconds or null,
+    # "unload_after_load": the number of loads to unload after, true for one}
     settings = await request.json()
     observed.update(loads=[], tracks=[], read_timeout=settings.get("read_timeout"),
-                    unload_after_load=bool(settings.get("unload_after_load")))
+                    unload_after_load=int(settings.get("unload_after_load") or 0))
     return observed
 
 
@@ -186,9 +218,31 @@ def gpu_job_unload():
     return {"loaded": llm_service.is_loaded()}
 
 
+@api.put("/api/v1/e2e/generation")
+async def set_generation(request: Request):
+    # {"running": true} holds upstream's generation lock as a running job of the
+    # GPU does, {"running": false} lets it go
+    running = bool((await request.json()).get("running"))
+    if running and not HELD_BY_TEST.is_set():
+        if not GENERATION_LOCK.acquire(timeout=30):
+            raise HTTPException(status_code=409, detail="The generation lock stayed held for 30 s.")
+        HELD_BY_TEST.set()
+    elif not running and HELD_BY_TEST.is_set():
+        HELD_BY_TEST.clear()
+        GENERATION_LOCK.release()
+    return {"running": HELD_BY_TEST.is_set()}
+
+
 @api.get("/api/v1/models")
 def models():
-    return {"families": [], "models": []}
+    # the start model of the interface, whose options it loads, as a model that
+    # takes text: without one, Video › Frames refuses «Enhance prompt» with «No
+    # enabled model can use the current text inputs.» before it sends a request
+    return {"families": [], "models": [{
+        "model_type": "ltx2_22B_distilled_1_1", "name": "LTX-2", "family": "ltx2",
+        "architecture": "ltx2_22B_distilled_1_1", "is_i2v": False, "is_t2v": True,
+        "guidance_max_phases": 1, "fps": 16, "is_downloaded": True,
+    }]}
 
 
 @api.get("/api/v1/model-options/{model_type}")
@@ -247,8 +301,8 @@ def icon():
     return Response(PIXEL, media_type="image/png")
 
 
-def song_writer_source(path=LAUNCH):
-    """The song writer handlers of launch.py with their helpers and the imports of the patch."""
+def launch_source(path=LAUNCH):
+    """The song writer and enhancement handlers of launch.py with their helpers and the imports of the patch."""
     source = open(path, encoding="utf-8").read()
     lines = source.splitlines(keepends=True)
     parts, found = [], set()
@@ -257,37 +311,64 @@ def song_writer_source(path=LAUNCH):
             take = any(alias.name.startswith("maestro_") for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             take = (node.module or "").startswith("maestro_")
-        elif isinstance(node, ast.Assign):
-            names = {target.id for target in node.targets if isinstance(target, ast.Name)}
-            take = bool(names & SONG_WRITER_CONSTANTS)
-            found |= names & SONG_WRITER_CONSTANTS
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = {target.id for target in targets if isinstance(target, ast.Name)}
+            take = bool(names & CONSTANTS)
+            found |= names & CONSTANTS
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            take = node.name in SONG_WRITER_FUNCTIONS | SONG_WRITER_OPTIONAL
-            found |= {node.name} & (SONG_WRITER_FUNCTIONS | SONG_WRITER_OPTIONAL)
+            take = node.name in FUNCTIONS | OPTIONAL
+            found |= {node.name} & (FUNCTIONS | OPTIONAL)
         else:
             take = False
         if take:
             first = min([node.lineno, *(decorator.lineno for decorator in getattr(node, "decorator_list", []))])
             parts.append("".join(lines[first - 1:node.end_lineno]))
-    missing = (SONG_WRITER_CONSTANTS | SONG_WRITER_FUNCTIONS) - found
+    missing = (CONSTANTS | FUNCTIONS) - found
     if missing:
         raise RuntimeError(f"{path} has no {', '.join(sorted(missing))}, which the harness runs")
     return "\n\n".join(parts)
 
 
-# launch.py's song writer routes, registered on this app before the interface
-exec(compile(song_writer_source(), LAUNCH, "exec"), {
+# launch.py's song writer and enhancement routes, registered on this app before the interface
+LAUNCH_GLOBALS = {
     "__name__": "launch",
     "api": api, "Request": Request, "HTTPException": HTTPException,
     "asyncio": asyncio, "math": math, "os": os, "re": re,
     "wgp": WGP, "enhancement_settings": enhancement_settings,
+    # the enhancement slot: upstream's generation lock, no queued jobs, the
+    # enhancement context of the image and a directory for the writer's drafts
+    "_gen_lock": GENERATION_LOCK, "_jobs": {}, "snapshot_job": lambda job: job,
+    "uuid": uuid, "time": time, "Path": Path, "wraps": wraps, "_app_dir": APP_DIR,
+    "captured_settings": captured_settings, "enhancement_context": enhancement_context,
+    "enhancement_warnings": enhancement_warnings, "record_review_warning": record_review_warning,
     # the Director's workspace and the pipeline it renders with
     "_get_active_workspace": lambda: "e2e",
     "_workspace_dir": lambda workspace=None: os.path.join(DIRECTOR_WORKSPACE, workspace or "e2e"),
     "_init_pipeline": lambda: None,
     # no GPU: _llm_default_device chooses the CPU
     "torch": types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
-})
+    # the queued job keeps its phase and message
+    "update_job": lambda job, **changes: job.update(changes),
+}
+exec(compile(launch_source(), LAUNCH, "exec"), LAUNCH_GLOBALS)
+
+
+@api.post("/api/v1/e2e/deferred-enhancement")
+def deferred_enhancement(payload: dict):
+    # upstream's enhancement of a queued job, in a thread of the server without
+    # an event loop, as the queue runs it once the job's turn on the GPU comes:
+    # the job's prompt afterwards, or the error the job would end with beside
+    # the job's prompt at that moment
+    job, raw_params = {"id": "e2e-job", "params": {}}, {"_deferred_prompt_enhance": payload, "prompt": payload.get("prompt")}
+    try:
+        LAUNCH_GLOBALS["_apply_deferred_prompt_enhancement"](job, raw_params)
+    except Exception as error:
+        detail = getattr(error, "detail", None)
+        return {"error": type(error).__name__, "status": getattr(error, "status_code", None),
+                "detail": detail if isinstance(detail, (dict, str)) else str(error), "prompt": raw_params["prompt"]}
+    return {"prompt": raw_params["prompt"]}
+
 
 api.mount("/", StaticFiles(directory="/opt/maestro/src/ui/dist", html=True))
 

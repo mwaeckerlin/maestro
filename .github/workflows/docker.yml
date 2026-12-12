@@ -27,4 +27,15 @@ jobs:
     with:
       architectures: '["amd64","arm64"]'
       free-disk: true
+      # one job per command and architecture, each below 15 minutes, beside the
+      # build. Measured in run 48993373797 (1.0.28), without the pull of the
+      # image: the contracts 1:39 on amd64 and 1:23 on arm64; the stack of the
+      # e2e suite 1:40 and 1:29; the tests of the base path and the song writer
+      # 6:52 on amd64 and, without the one test that ran into its 900 s wait,
+      # 3:57 on arm64, where the real model needs 0.52 to 0.57 of the time it
+      # needs on amd64. The prompt enhancement runs in a job of its own. On an
+      # amd64 workstation (1.0.30, 2026-12-12) the songs job took 4:40 with its
+      # stack, 3:50 of them tests, and the enhancement job 2:18, 1:28 of them
+      # tests; the tests of the songs ran 1.8 times as long in the pipeline.
+      test-jobs: '["npm run test:contracts", "npm run test:e2e:image:songs", "npm run test:e2e:image:enhancement"]'
     secrets: inherit
