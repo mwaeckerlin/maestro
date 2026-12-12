@@ -2,8 +2,8 @@
 
 - **Subject:** the image `mwaeckerlin/maestro`, which runs the [generation studio](#generation-studio) headless on a [GPU](#gpu), as the repository builds and publishes it
 - **Audience:** operators who run the image on a [GPU](#gpu) server, developers who change the image
-- **Basis:** `Dockerfile`, `app/maestro_serve.py`, `app/maestro-base-path.js`, `bin/upstream-install.py`, `bin/collect-runtime.py`, `docker-compose.yml`, `tests/`, `.github/workflows/docker.yml`, [FEATURES.md](FEATURES.md), [README.md](README.md)
-- **Date:** 2026-12-09
+- **Basis:** `Dockerfile`, `app/maestro_serve.py`, `app/maestro-base-path.js`, `app/maestro_off_loop.py`, `app/maestro_song_writer.py`, `app/maestro_model_files.py`, `patch/ui/`, `bin/upstream-install.py`, `bin/upstream-patch.py`, `bin/collect-runtime.py`, `docker-compose.yml`, `tests/`, `.github/workflows/docker.yml`, [FEATURES.md](FEATURES.md), [README.md](README.md)
+- **Date:** 2026-12-11
 
 ## 1. Introduction and Goals
 
@@ -58,6 +58,8 @@ result --> studio
 | F13 | `HEALTHCHECK`: healthy once `/` answers; start period 15 minutes. |
 | F15 | An API key of the studio comes from a file, such as a Docker secret, named by `MAESTRO_<SETTING>_FILE`; `wgp_config.json` is readable for the service user only. |
 | F16 | Every new container on the same `/state` starts: `/etc/machine-id` links to `/state/machine-id`, which a start writes where it is missing or empty; where the id changes, Agent Access binds to the new one. |
+| F17 | Write Song and the Director's music track ask for Max tokens for thinking and song together; the user chooses language model, thinking level and Max tokens, default `services.song_writer_max_tokens` or 12288; a song that does not come back ends with a code, a sentence and its figures. |
+| F18 | Every call of the API that loads or calls the language model runs in a worker thread of its own, beside the event loop of the server and beside the other calls. |
 
 ### 1.2 Quality Goals
 
@@ -138,6 +140,8 @@ pypi --> img : packages at build time
 | Volumes | `/models`, `/output`, `/state`; `/tmp` without a mount |
 | Health | `maestro_serve.py --health`: `GET http://127.0.0.1:42003/` within 10 seconds answers 200 |
 | Build argument | `MAESTRO_SOURCE`, default `https://github.com/Blizaine/Maestro.git#main` |
+| Studio setting | `services.song_writer_max_tokens` in `wgp_config.json` or `MAESTRO_CONFIG`, a whole number of at least 1, default 12288 |
+| Song writer | `POST /api/v1/llm/write-song` and `POST /api/v1/director/generate-music` with `llm_model`, `reasoning`, `max_tokens` beside upstream's fields; `GET /api/v1/llm/write-song/options`; the remote provider receives `max_tokens` and `reasoning_effort`; a song that does not come back answers with `detail` `code`, `message`, `params` |
 
 ## 4. Solution Strategy
 
@@ -149,6 +153,7 @@ pypi --> img : packages at build time
 | The studio runs from a copy of its app directory in `/state`. | The studio writes into its own app directory, and the code of the image stays read-only. | F2, F7 |
 | A script before the bundle rebases root-absolute URLs, and an ASGI middleware turns `X-Forwarded-Prefix` into `root_path`. | The studio has no setting for a base path. | F9 |
 | Native build per architecture, with replacements for the x86_64-only pins on arm64. | The arm64 target is a [GPU](#gpu) system with unified memory. | F11 |
+| `bin/upstream-patch.py` changes `launch.py` and the Write Song panel at build time, found in the syntax tree and by exact text; a place that changed stops the build. | The studio has no setting for the song writer's model, thinking and limit, its async functions call the language model on the event loop, and its download in Settings › Enabled Models fetches nothing for a model without checkpoint URLs. | F5, F17, F18 |
 
 ## 5. Building Block View
 
@@ -169,8 +174,8 @@ rectangle "mwaeckerlin" {
     component "stage build" as build
     component "stage install" as install
     component "final stage" as final
-    component "bin/upstream-install.py\nbin/collect-runtime.py" as bin
-    component "app/maestro_serve.py\napp/maestro-base-path.js" as app
+    component "bin/upstream-install.py\nbin/upstream-patch.py\nbin/collect-runtime.py" as bin
+    component "app/maestro_serve.py\napp/maestro-base-path.js\napp/maestro_off_loop.py\napp/maestro_song_writer.py\napp/maestro_model_files.py\npatch/ui/" as app
   }
 }
 vb --> build : FROM
@@ -187,12 +192,17 @@ install --> final : /runtime, python, venv, src
 | Building block | Responsibility |
 | --- | --- |
 | Stage `build` | Build tools, `curl`, `git`, `python3`, `nodejs`, `npm`, `ffmpeg` and libraries from the [Linux distribution](#linux-distribution); `uv` from the [Python package manager](#python-package-manager) installer; the upstream source from `MAESTRO_SOURCE` with `ADD`; a virtual environment in `/opt/maestro/venv` with upstream's Python version in `/opt/maestro/python`. |
-| Stage `install` | `requirements`, `onnxruntime-gpu`, `hf-xet` and `pip`, `torch`, `aarch64-extras`, both optional kernel installers, `seedvc` without its `.git`, `foreign-libraries`; the interface built with `npm ci` and `npx vite build --base=./`, with `maestro-base-path.js` loaded first in `index.html`; `maestro_serve.py` added and the app compiled; the runtime closure in `/runtime`, `ldconfig` as a binary, `/runtime/tmp` with mode 1777, the link `/runtime/etc/machine-id` to `/state/machine-id`, and `/volumes/models`, `/volumes/output`, `/volumes/state`. |
+| Stage `install` | `requirements`, `onnxruntime-gpu`, `hf-xet` and `pip`, `torch`, `aarch64-extras`, both optional kernel installers, `seedvc` without its `.git`, `foreign-libraries`; the interface installed with `npm ci`, the song writer files of `patch/ui/` copied in and `upstream-patch.py ui` applied, checked with `npx tsc -b` and built with `npx vite build --base=./`, with `maestro-base-path.js` loaded first in `index.html`; `maestro_serve.py`, `maestro_off_loop.py`, `maestro_song_writer.py` and `maestro_model_files.py` added, `upstream-patch.py launch` applied and the app compiled; the runtime closure in `/runtime`, `ldconfig` as a binary, `/runtime/tmp` with mode 1777, the link `/runtime/etc/machine-id` to `/state/machine-id`, and `/volumes/models`, `/volumes/output`, `/volumes/state`. |
 | [Final stage](#final-stage) | `mwaeckerlin/ubuntu-scratch` with `/runtime`, `/opt/maestro/python`, `/opt/maestro/venv` and `/opt/maestro/src` owned by root, the three volume directories owned by `somebody`, `EXPOSE 42003`, `VOLUME`, `HEALTHCHECK`, `WORKDIR /state` and the entry point `maestro_serve.py`. |
 | `bin/upstream-install.py` | One subcommand per installation step: `python-version`, `pytorch-index`, `requirements`, `onnxruntime-gpu`, `aarch64-extras`, `torch`, `seedvc`, `optional-kernels`, `foreign-libraries`. |
 | `bin/collect-runtime.py` | Copies binaries, their shared libraries, named files and the files of named packages into one directory. |
+| `bin/upstream-patch.py` | `launch`: every synchronous call that loads or calls the language model in an async function into a worker thread, the song writer with its check in Write Song and the Director's music track, the route of the song writer settings, and in `_download_model_files` and `_check_model_downloaded` the files of the family handler for a model without checkpoint URLs. `ui`: the song writer settings in the Write Song panel and the requests of the API client. |
 | `app/maestro_serve.py` | The launcher of 6.1 and the health check of 6.3. |
 | `app/maestro-base-path.js` | Loaded before the bundle; puts the prefix of the page address in front of every root-absolute URL the page requests. |
+| `app/maestro_off_loop.py` | `in_thread` of 6.4: one call in a worker thread of its own, awaited by the async function that makes it. |
+| `app/maestro_song_writer.py` | The song writer of 6.4: the check of a request's choice, the arguments of `llm_service.generate`, the wrappers of the three `llm_service` functions that build, record and measure a request, the codes of a song that does not come back and the choices of the panel. |
+| `app/maestro_model_files.py` | The files the family handler of a model names in `query_model_files`, and whether `process_files_def` would fetch none of them: a checkpoint root holds every file of a folder, and the download target holds no incomplete copy of that folder. |
+| `patch/ui/` | `songWriter.ts`, the choice kept in the browser and the requests with their errors, and `SongWriterSettings.tsx`, the panel «Song writer». |
 
 ### 5.2 Runtime Content
 
@@ -267,6 +277,46 @@ In the browser `maestro-base-path.js` takes the prefix from the address the page
 ### 6.3 Health Check
 
 Every 30 seconds the [container engine](#container-engine) runs `maestro_serve.py --health`, which requests `/` on `127.0.0.1:42003` with a timeout of 10 seconds and exits 0 on status 200. The studio mounts `/` as the last step of its start, so the status stays `starting` while the engine imports, for a start period of 900 seconds; three failures after it mark the container unhealthy.
+
+### 6.4 Write Song
+
+![Write Song](maestro-write-song.svg)
+
+<details>
+<summary>PlantUML source</summary>
+
+```plantuml
+@startuml maestro-write-song
+participant "Browser" as browser
+participant "event loop\nof the server" as loop
+participant "worker threads\n(in_thread)" as worker
+participant "[[#language-model Language model]]" as llm
+browser -> loop : POST /api/v1/llm/write-song\ndescription, llm_model, reasoning, max_tokens
+loop -> loop : validate the choice
+alt invalid choice
+  loop --> browser : 400 song_writer.invalid_*
+end
+loop -> worker : load the model
+loop -> worker : writer(choice) with upstream's arguments
+worker -> llm : max_tokens, model,\nreasoning_effort where chosen
+alt timeout, no connection or HTTP error
+  worker --> browser : 504 song_writer.timeout, 502 song_writer.unreachable\nor 502 song_writer.provider_error
+else answer
+  llm --> worker : answer, finish_reason, usage
+  alt finish_reason length
+    worker --> browser : 422 song_writer.truncated
+  else no [STYLE] or [LYRICS]
+    worker --> browser : 502 song_writer.no_sections
+  else song complete
+    worker --> browser : 200 style, lyrics
+  end
+end
+@enduml
+```
+
+</details>
+
+The panel loads `GET /api/v1/llm/write-song/options` and sends the stored choice with every song, as the Director's «Write Song» and music track do. Before upstream loads the model, the song writer checks the choice: a model it does not list (with Remote and OpenAI the configured one and those of the provider's `/v1/models`, asked only when the request names another model; with Local and Anthropic the configured one), an unknown level, a `max_new_tokens` that is no whole number and Max tokens below it answer 400. Max tokens is the limit of the request. An OpenAI-compatible provider receives it as `max_tokens` and the level as `reasoning_effort`, «Off» as `none` and «Model's default» as no field, and the model divides the limit between thinking and song; Local receives upstream's `max_new_tokens` for the song and the rest as thinking budget, with its thinking switch and level. The chosen model goes into this request only; the loaded model stays the configured one, which every other request uses. `llm_service` builds the request, records it and builds its completion figures in three functions, which the song writer wraps for the requests of its own thread: the request and its record carry the chosen model, and the figures give `finish_reason` and the token counts. Loading the model and the request run in a worker thread each, so the event loop answers every other request and other calls of the model run beside the song. A request the provider does not answer within 600 seconds, cannot receive or refuses ends with its code; the part of a song written before Max tokens is not returned. The Director's music track runs the same song writer and renders no track when the song fails.
 
 ## 7. Deployment View
 
@@ -348,7 +398,7 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 
 ### 8.4 Tests
 
-`npm test` runs, none of them with a [GPU](#gpu): `tests/docs-contract.sh`; `tests/image-contract.sh` (no `sh`, `bash`, `busybox`, `perl`); `tests/runtime/check_runtime.py` inside the image (Python and `torch` builds of upstream, every requirement installed and importable, the programs, the launcher, no library of another architecture); `tests/run-start.sh`, the `docker run` of the README up to «Found no NVIDIA driver»; and `tests/e2e/`, the interface of the image behind a [reverse proxy](#reverse-proxy) with a stripped prefix, driven by a browser against a harness that serves the real interface. The running server is not measured.
+`npm test` runs, none of them with a [GPU](#gpu): `tests/docs-contract.sh`; `tests/image-contract.sh` (no `sh`, `bash`, `busybox`, `perl`); `tests/runtime/check_runtime.py` inside the image (Python and `torch` builds of upstream, every requirement installed and importable, the programs, the launcher, no library of another architecture); `tests/run-start.sh`, the `docker run` of the README up to «Found no NVIDIA driver»; and `tests/e2e/`, the interface of the image behind a [reverse proxy](#reverse-proxy) with a stripped prefix, driven by a browser against a harness that serves the real interface and runs both song writers of the image's `launch.py` against LiteLLM with `qwen3:0.6b` on Ollama as [language model](#language-model), and against a fake OpenAI-compatible model for a truncated song, an answer without sections and a timeout. The running server is not measured.
 
 ## 9. Architecture Decisions
 
@@ -360,7 +410,11 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | `ldconfig.real` installed as `/sbin/ldconfig` | The shell wrapper of the [Linux distribution](#linux-distribution) | The wrapper cannot run without a shell. |
 | App directory copied to `/state` at every start | Writable code in the image | The code stays read-only and an updated image brings its own version. |
 | Machine id in `/state/machine-id`, linked from `/etc/machine-id` | The host's id mounted by every deployment; one fixed id in the image | Every deployment restarts without a setting of its own, and every installation has its own id. |
-| Base path in a browser script and an ASGI middleware | A patch of the studio | The upstream source stays unchanged. |
+| Base path in a browser script and an ASGI middleware | A patch of the studio | The studio needs no change for it. |
+| Song writer and model calls patched at build time by `bin/upstream-patch.py` | A fork of the studio; a proxy in front of the API | The image keeps following upstream's `main`; the patch finds its places in the syntax tree and by exact text, and a changed place stops the build with its name. |
+| Each synchronous call of the language model in a worker thread of its own, as upstream's `await asyncio.to_thread(...)` | One worker loop for every handler; one lock for whole handlers | One shared worker made a job submission and every other model call wait for a song, and a lock over whole handlers would hold a job submission for the minutes of the Director's music rendering. The song writer keeps the figures of its request per thread, so a call beside it cannot change them; upstream's Director pipeline reads `llm_service`'s figures of the last call, as it already does beside upstream's own threaded calls. |
+| The song writer names its chosen model in its own request | Load the chosen model | The loaded model stays the configured one, so a choice never reaches another request. |
+| Max tokens default 12288 | A limit of millions of tokens | The studio waits 600 seconds for an answer; at 784 tokens in 31 seconds, 12288 tokens take about 490 seconds. |
 | arm64 replacements: `onnxruntime-gpu` latest, `decord2`, `gstaichi`, `torchcodec` from the [PyTorch package index](#pytorch-index) with `nvidia-npp` | Leave arm64 out | The arm64 [GPU](#gpu) system needs them; four upstream pins exist for x86_64 only. |
 
 ## 10. Quality Requirements
@@ -379,6 +433,9 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | A prefix header carries a scheme or markup. | It is ignored. | `tests/e2e/test_base_path.py` › test_invalid_forwarded_prefix_is_ignored |
 | The arm64 image is inspected. | No shared library of another architecture. | `tests/runtime/check_runtime.py` › no_shared_library_of_another_architecture |
 | A shell is started as entry point. | The start fails for `sh`, `bash`, `busybox` and `perl`. | `tests/image-contract.sh` |
+| A model that thinks writes a song through LiteLLM, and Write Song runs without a choice. | Style and Lyrics are filled. | `tests/e2e/test_song_writer.py` › test_default_song_from_the_real_model |
+| Max tokens ends before the song is complete. | The panel names the limit and the thinking tokens. | `tests/e2e/test_song_writer.py` › test_song_stopped_at_the_limit_shows_the_cause |
+| The model holds a song for 6 seconds. | The server and a second model call answer within 2 seconds. | `tests/e2e/test_song_writer.py` › test_server_and_other_model_calls_answer_while_the_model_writes |
 
 [TESTS.md](TESTS.md) lists every test with its feature.
 
@@ -392,7 +449,8 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 | No authentication in the studio | Whoever reaches port 42003 uses the studio. | The README requires the authentication of the [reverse proxy](#reverse-proxy). |
 | Prompts in the log and in `/state` | Prompts reach the disk of the host. | The README names the logging driver `none`. |
 | `xformers`, `lightx2v_kernel`, `nunchaku` and the optional attention and GGUF kernels are absent on arm64. | The studio uses other attention modes and dequantises GGUF models without those kernels. | Named in the build log and in the README. |
-| Two build warnings of upstream's interface | The bundle exceeds 500kB, and one module is imported dynamically and statically. | They come from the unchanged upstream source. |
+| Two build warnings of upstream's interface | The bundle exceeds 500kB, and one module is imported dynamically and statically. | They come from parts of the upstream source the image does not change. |
+| The build patches upstream's `launch.py` and Write Song panel. | An upstream change to a patched place stops the build until the patch follows it. | Intended; the step names the file and the place. |
 
 ## 12. Glossary
 
@@ -419,6 +477,7 @@ The telemetry of the [model hub](#model-hub) client and of `gradio` is off, and 
 <tr><td><a id="python-package-manager"></a>Python package manager</td><td>Creates the environment and installs the packages; <code>uv</code>, installed from astral.sh</td><td colspan="2">Astral Software Inc.</td></tr>
 <tr><td><a id="linux-distribution"></a>Linux distribution</td><td>Build tools, <code>ffmpeg</code>, <code>git</code>, <code>gcc</code> and the GNU C library of the runtime; Ubuntu</td><td colspan="2">Canonical Ltd.</td></tr>
 <tr><td><a id="reverse-proxy"></a>Reverse proxy</td><td>Routes and strips the path prefix and authenticates; Traefik in the README example and in the test stack</td><td colspan="2">Traefik Labs</td></tr>
+<tr><td><a id="language-model"></a>Language model</td><td>Writes songs and plans prompts for the studio, local or through an OpenAI-compatible provider; LiteLLM in the README example, in front of an Ollama Qwen 35B-A3B</td><td colspan="2">BerriAI (LiteLLM), Ollama Inc., Alibaba Cloud (Qwen)</td></tr>
 <tr><td><a id="remote-access"></a>Remote access network</td><td>The route the desktop launcher refreshes at every start; Tailscale</td><td colspan="2">Tailscale Inc.</td></tr>
 <tr><td><a id="container-engine"></a>Container engine</td><td>Builds and runs the image, runs the health check; Docker Engine with BuildKit and Docker Compose</td><td colspan="2">Docker, Inc.</td></tr>
 <tr><td><a id="container-orchestrator"></a>Container orchestrator</td><td>Runs the image as a service over several hosts; Docker Swarm</td><td colspan="2">Docker, Inc.</td></tr>

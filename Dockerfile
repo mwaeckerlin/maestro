@@ -20,7 +20,7 @@ ENV UV_PYTHON_INSTALL_DIR="/opt/maestro/python" \
     UV_HTTP_TIMEOUT="600" \
     UV_HTTP_RETRIES="10" \
     UV_CONCURRENT_DOWNLOADS="2"
-COPY bin /opt/maestro/bin
+COPY bin/upstream-install.py bin/collect-runtime.py /opt/maestro/bin/
 # The upstream source, main branch by default; BuildKit compares the remote
 # commit on every build, so a new upstream commit rebuilds from here.
 ARG MAESTRO_SOURCE="https://github.com/Blizaine/Maestro.git#main"
@@ -56,6 +56,15 @@ RUN rm -rf app/postprocessing/seedvc/.git
 RUN python3 /opt/maestro/bin/upstream-install.py foreign-libraries
 WORKDIR /opt/maestro/src/ui
 RUN --mount=type=cache,id=/home/somebody/.npm,target=/root/.npm npm ci
+# The song writer settings of the Write Song panel
+WORKDIR /opt/maestro/src
+COPY patch/ui/songWriter.ts ui/src/lib/songWriter.ts
+COPY patch/ui/SongWriterSettings.tsx ui/src/components/Sidebar/SongWriterSettings.tsx
+COPY bin/upstream-patch.py /opt/maestro/bin/upstream-patch.py
+RUN python3 /opt/maestro/bin/upstream-patch.py ui
+WORKDIR /opt/maestro/src/ui
+# the type check of upstream's `npm run build`
+RUN npx tsc -b
 # Relative asset URLs, so the interface also works below a path prefix. Vite
 # builds directly: the build script of upstream's `npm run build` takes no
 # --base, and its receipt is for upstream's own checks.
@@ -66,6 +75,10 @@ RUN grep -q 'src="./maestro-base-path.js"' dist/index.html
 RUN rm -rf node_modules
 WORKDIR /opt/maestro/src
 COPY app/maestro_serve.py app/maestro_serve.py
+# the language model calls of the API in worker threads, the song writer, and
+# the pre-download of models without checkpoint URLs
+COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_model_files.py app/
+RUN python3 /opt/maestro/bin/upstream-patch.py launch
 RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
 
 # The runtime closure for the final stage: the shared libraries of every

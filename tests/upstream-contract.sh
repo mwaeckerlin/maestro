@@ -80,6 +80,198 @@ else
     _fail "torch_dependencies_installed_after_no_deps" "${result}"
 fi
 
+echo "==> Upstream patch: bin/upstream-patch.py"
+
+PATCHER="$(pwd)/bin/upstream-patch.py"
+SAMPLE="${SOURCE}/patch"
+mkdir -p "${SAMPLE}/app/services" "${SAMPLE}/ui/src/lib" "${SAMPLE}/ui/src/api" "${SAMPLE}/ui/src/components/Sidebar"
+: > "${SAMPLE}/app/services/__init__.py"
+cat > "${SAMPLE}/app/services/llm_service.py" << 'PYTHON'
+def load_model():
+    pass
+
+
+def generate(prompt, max_new_tokens=256):
+    return prompt
+PYTHON
+cat > "${SAMPLE}/app/launch.py" << 'PYTHON'
+import asyncio
+from fastapi import FastAPI, HTTPException, Request
+api = FastAPI()
+
+
+def _ensure_llm_loaded():
+    from services import llm_service
+    llm_service.load_model()
+
+
+def _parse_song_output(raw, instrumental):
+    return raw, ""
+
+
+@api.get("/api/v1/status")
+async def status():
+    return {}
+
+
+async def _plan(body):
+    from services import llm_service
+    return llm_service.generate(prompt=body["prompt"])
+
+
+@api.post("/api/v1/generate")
+async def generate(request: Request):
+    body = await request.json()
+    return {"plan": await _plan(body)}
+
+
+@api.post("/api/v1/llm/write-song")
+async def llm_write_song(request: Request):
+    from services import llm_service
+    body = await request.json()
+    _ensure_llm_loaded()
+    try:
+        raw = llm_service.generate(prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"raw": raw}
+
+
+@api.post("/api/v1/director/generate-music")
+async def director_generate_music(request: Request):
+    from services import llm_service
+    body = await request.json()
+    _ensure_llm_loaded()
+    try:
+        raw = await asyncio.to_thread(llm_service.generate, prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Song writing failed: {e}")
+    return {"raw": raw}
+
+
+def _check_model_downloaded(model_type: str) -> bool:
+    groups = _model_weight_groups(model_type)
+    if not groups:
+        return False
+    return all(groups)
+
+
+def _download_model_files(model_type: str):
+    model_file_list = [wgp.get_model_filename(model_type=model_type)]
+    source_type_list = [0]
+    for filename, source_type in zip(model_file_list, source_type_list):
+        if len(filename) == 0:
+            continue
+        wgp.download_models(filename, model_type, source_type, 1)
+    if not _check_model_downloaded(model_type):
+        raise Exception("Download finished but the checkpoint could not be located")
+PYTHON
+cp -r "${SAMPLE}/app" "${SOURCE}/app-original"
+# every synchronous model call in an async function, a helper as much as a
+# route, runs in a worker thread of its own; the call already handed to a
+# thread and the route without a model stay as they are; both song writers
+# check the choice before they load the model, call maestro_song_writer and
+# pass its errors on, and Write Song gets its settings route; a model without
+# checkpoint URLs downloads the files of its family handler, which then decide
+# whether it is downloaded
+result=$(cd "${SAMPLE}" && python3 -I "${PATCHER}" launch 2>&1 && python3 -I - app/launch.py << 'PYTHON' 2>&1
+import sys
+
+for line in open(sys.argv[1], encoding="utf-8"):
+    if "_maestro" in line or 'download_models("' in line or "if not any(" in line:
+        print(line.strip())
+PYTHON
+)
+expected='upstream-patch: app/launch.py: model calls in worker threads: _plan, llm_write_song, director_generate_music
+upstream-patch: app/launch.py: song writer in llm_write_song, director_generate_music, route /api/v1/llm/write-song/options
+upstream-patch: app/launch.py: family files of a model without checkpoint URLs in _download_model_files, _check_model_downloaded
+from maestro_off_loop import in_thread as _maestro_in_thread
+import maestro_song_writer as _maestro_song_writer
+import maestro_model_files as _maestro_model_files
+return (await _maestro_in_thread(lambda: llm_service.generate(prompt=body["prompt"])))
+_maestro_song_choice = _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))
+(await _maestro_in_thread(lambda: _ensure_llm_loaded()))
+raw = (await _maestro_in_thread(lambda: _maestro_song_writer.writer(_maestro_song_choice, _parse_song_output)(prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))))
+except _maestro_song_writer.SongWriterError:
+return _maestro_song_writer.options(enhancement_settings(wgp.server_config.get("services", {})))
+_maestro_song_choice = _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))
+(await _maestro_in_thread(lambda: _ensure_llm_loaded()))
+raw = await asyncio.to_thread(_maestro_song_writer.writer(_maestro_song_choice, _parse_song_output), prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))
+except _maestro_song_writer.SongWriterError:
+return _maestro_model_files.family_files_present(wgp, model_type)
+if not any(model_file_list):
+wgp.download_models("", model_type, 0, -1)'
+if [[ "${result}" == "${expected}" ]]; then
+    _pass "launch_model_calls_in_worker_threads_and_song_writer"
+else
+    _fail "launch_model_calls_in_worker_threads_and_song_writer" "${result}"
+fi
+
+# a module the call graph cannot read could hide a call of the model, so it
+# stops the build
+BROKEN="${SOURCE}/broken"
+mkdir -p "${BROKEN}"
+cp -r "${SOURCE}/app-original" "${BROKEN}/app"
+printf '%s\n' "def planner(:" > "${BROKEN}/app/services/planner.py"
+result=$(cd "${BROKEN}" && python3 -I "${PATCHER}" launch 2>&1)
+if [[ "${result}" == "upstream-patch: services.planner does not parse ("*", line 1), so its calls of the model are unknown" ]]; then
+    _pass "unreadable_module_stops_the_patch"
+else
+    _fail "unreadable_module_stops_the_patch" "${result}"
+fi
+
+# a readiness check that no longer answers a model without weight groups with
+# False stops the build with the function and the place it looks for
+MOVED="${SOURCE}/moved"
+mkdir -p "${MOVED}"
+cp -r "${SOURCE}/app-original" "${MOVED}/app"
+python3 -I - "${MOVED}/app/launch.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+launch = Path(sys.argv[1])
+launch.write_text(launch.read_text(encoding="utf-8").replace("    if not groups:\n        return False\n", ""), encoding="utf-8")
+PYTHON
+result=$(cd "${MOVED}" && python3 -I "${PATCHER}" launch 2>&1)
+if [[ "${result}" == "upstream-patch: _check_model_downloaded in app/launch.py has 0 places 'if not groups: return False', expected one" ]]; then
+    _pass "readiness_check_anchor_missing_stops_the_patch"
+else
+    _fail "readiness_check_anchor_missing_stops_the_patch" "${result}"
+fi
+
+# a download loop that no longer walks the file list with zip stops the build
+# with the function and the line of the loop
+LOOP="${SOURCE}/loop"
+mkdir -p "${LOOP}"
+cp -r "${SOURCE}/app-original" "${LOOP}/app"
+python3 -I - "${LOOP}/app/launch.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+launch = Path(sys.argv[1])
+launch.write_text(launch.read_text(encoding="utf-8").replace(
+    "zip(model_file_list, source_type_list)", "enumerate(model_file_list)"), encoding="utf-8")
+PYTHON
+result=$(cd "${LOOP}" && python3 -I "${PATCHER}" launch 2>&1)
+if [[ "${result}" == "upstream-patch: _download_model_files in app/launch.py no longer loops over zip(<file list>, ...) (line "*")" ]]; then
+    _pass "download_loop_anchor_missing_stops_the_patch"
+else
+    _fail "download_loop_anchor_missing_stops_the_patch" "${result}"
+fi
+
+# a place of the interface that upstream changed stops the build with its file
+# and the line the step looks for
+: > "${SAMPLE}/ui/src/lib/songWriter.ts"
+: > "${SAMPLE}/ui/src/components/Sidebar/SongWriterSettings.tsx"
+: > "${SAMPLE}/ui/src/components/Sidebar/MusicControls.tsx"
+printf '%s\n' "import { getJson } from './readRequest'" > "${SAMPLE}/ui/src/api/client.ts"
+result=$(cd "${SAMPLE}" && python3 -I "${PATCHER}" ui 2>&1)
+if [[ "${result}" == *"ui/src/api/client.ts contains 0 times, expected once: export async function writeSong(params: {"* ]]; then
+    _pass "ui_anchor_missing_names_file_and_line"
+else
+    _fail "ui_anchor_missing_names_file_and_line" "${result}"
+fi
+
 echo ""
 echo "==> Upstream layout contract results: ${PASS} passed, ${FAIL} failed"
 if [[ ${FAIL} -gt 0 ]]; then

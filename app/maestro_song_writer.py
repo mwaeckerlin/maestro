@@ -1,0 +1,415 @@
+"""The song writer of Write Song with the language model, thinking level and token limit the user chooses.
+
+Upstream asks the language model for a song with max_tokens 1024 (1536 for
+MiniMax Music3) and leaves the thinking to the model. A model that thinks first
+spends that limit on its thinking, stops with finish_reason "length" and leaves
+the song empty or cut. bin/upstream-patch.py has both song writers of
+launch.py, Write Song and the Director's music track, check the request with
+`validate` before upstream loads the model, and call `writer` instead of
+llm_service.generate:
+
+- The request's limit is Max tokens, at least the answer length upstream asks
+  for. An OpenAI-compatible provider receives only this total as max_tokens,
+  and the model divides it between thinking and the song; only Local receives
+  a separate thinking budget.
+- The user chooses the model (Remote and OpenAI: the configured one and every
+  model the provider lists in /v1/models for Maestro's key, the same list the
+  panel offers; Local and Anthropic: the configured one), the thinking level
+  (default, off, low, medium, high) and Max tokens. Without a choice the
+  configured model, the model's own thinking and the setting
+  `song_writer_max_tokens` apply.
+- An OpenAI-compatible provider receives the thinking level as
+  `reasoning_effort`, "off" as `none`.
+- A song the model stopped at the limit, an answer without [STYLE] or
+  [LYRICS], a model that does not answer within the read timeout, a provider
+  that cannot be reached and a provider that refuses the request end in
+  SongWriterError with a code and the figures of the request. The part of a
+  song the model wrote before the limit is not returned.
+"""
+import math
+import re
+import threading
+from typing import NamedTuple
+from urllib.parse import urlparse
+
+from fastapi import HTTPException
+
+MAX_TOKENS_SETTING = "song_writer_max_tokens"
+# The default of song_writer_max_tokens: thinking plus a complete song. Measured
+# on a remote Qwen 35B-A3B: 784 answer tokens in 31 s, so 12288 tokens take
+# about 490 s, below the 600 s llm_service waits for an answer.
+DEFAULT_MAX_TOKENS = 12288
+REASONING = ("default", "off", "low", "medium", "high")
+# OpenAI-compatible providers, which receive reasoning_effort
+OPENAI_COMPATIBLE = ("remote", "openai")
+# a local model whose highest reasoning level is called xhigh (Qwen3.8)
+LOCAL_EFFORT_FALLBACK = {"high": "xhigh"}
+# the longest value of the request or the provider's answer an error repeats
+ECHO = 256
+
+_thread = threading.local()
+_hook_lock = threading.Lock()
+
+
+class SongWriterError(HTTPException):
+    """A song the writer could not deliver: HTTP status, code, sentence and figures."""
+
+    def __init__(self, status_code, code, message, **params):
+        super().__init__(status_code=status_code, detail={"code": code, "message": message, "params": params})
+        self.code = code
+        self.message = message
+        self.params = params
+
+    def __str__(self):
+        return self.message
+
+
+class Choice(NamedTuple):
+    """One song request: the provider, the chosen model, thinking level and limits."""
+
+    provider: str
+    model: str
+    reasoning: str
+    max_tokens: int
+    answer_tokens: int
+    instrumental: bool
+
+
+def _llm_service():
+    from services import llm_service
+
+    # song writers run in worker threads of their own, side by side
+    with _hook_lock:
+        if not getattr(llm_service, "_maestro_song_writer", False):
+            _hook(llm_service)
+    return llm_service
+
+
+def _hook(llm_service):
+    """Give the requests of a song writer's thread their fields and keep their figures.
+
+    generate() builds the request, records it and builds its completion figures
+    in these three functions, and calls them by name, so the wrappers see every
+    request, streaming or not, and nothing else of llm_service changes.
+    """
+    for name in ("_finalize_payload", "_build_generation_metrics", "record_payload"):
+        if not callable(getattr(llm_service, name, None)):
+            raise RuntimeError(f"services.llm_service has no {name}, which the song writer wraps")
+    finalize = llm_service._finalize_payload
+    build_metrics = llm_service._build_generation_metrics
+    record = llm_service.record_payload
+
+    def finalize_payload(payload):
+        fields = getattr(_thread, "provider_fields", None)
+        if fields is None or llm_service._provider not in OPENAI_COMPATIBLE:
+            return finalize(payload)
+        _thread.recorded_model = fields["model"]
+        try:
+            return finalize({**payload, **{key: value for key, value in fields.items() if key != "model"}})
+        finally:
+            _thread.recorded_model = None
+
+    def record_payload(payload, *args, model_id=None, **kwargs):
+        # finalize names the loaded model, which requests beside this one share;
+        # the request and its record carry the chosen one
+        model = getattr(_thread, "recorded_model", None)
+        if model:
+            payload, model_id = {**payload, "model": model}, model
+        return record(payload, *args, model_id=model_id, **kwargs)
+
+    def build_generation_metrics(**figures):
+        metrics = build_metrics(**figures)
+        fields = getattr(_thread, "provider_fields", None)
+        if fields is not None:
+            metrics = {**metrics, "model_id": fields["model"]}
+            _thread.metrics = metrics
+        return metrics
+
+    llm_service._finalize_payload = finalize_payload
+    llm_service.record_payload = record_payload
+    llm_service._build_generation_metrics = build_generation_metrics
+    llm_service._maestro_song_writer = True
+
+
+def _echo(value):
+    """A value as an error repeats it: whole numbers as they are, everything else as shortened text."""
+    if isinstance(value, bool) or value is None:
+        return repr(value)
+    if isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
+        return value
+    return (value if isinstance(value, str) else repr(value))[:ECHO]
+
+
+def _whole(value, minimum=1):
+    return not isinstance(value, bool) and isinstance(value, int) and value >= minimum
+
+
+def default_max_tokens(services):
+    value = services.get(MAX_TOKENS_SETTING)
+    if value is None:
+        return DEFAULT_MAX_TOKENS
+    if not _whole(value):
+        raise SongWriterError(
+            500, "song_writer.invalid_setting",
+            f"The administrator's default for Max tokens (services.{MAX_TOKENS_SETTING}) is not a whole number "
+            "of at least 1. Enter Max tokens yourself, or ask the administrator to correct it.",
+            setting=f"services.{MAX_TOKENS_SETTING}", value=_echo(value),
+        )
+    return value
+
+
+def reasoning_choices(provider):
+    # Maestro's Anthropic request carries no reasoning setting
+    return ("default",) if provider == "anthropic" else REASONING
+
+
+def _address(url):
+    # scheme, host, port and path of an address, without credentials or query
+    try:
+        parsed = urlparse(url)
+        return f"{parsed.scheme}://{parsed.hostname}{f':{parsed.port}' if parsed.port else ''}{parsed.path}"
+    except Exception:
+        return None
+
+
+def _models(provider, services, llm_service, *, listed):
+    """The models the song writer offers: the configured one, then those the provider lists.
+
+    The third value is False where the provider's list was asked for and came
+    back without a model: get_available_models answers an unreadable list with
+    an empty one.
+    """
+    configured = llm_service.provider_model_id(provider, services)
+    models = [configured] if configured else []
+    read = True
+    if listed and provider in OPENAI_COMPATIBLE:
+        found = [model for model in llm_service.get_available_models(
+            provider=provider,
+            remote_url=llm_service.provider_base_url(provider, services),
+            api_key=llm_service.provider_api_key(provider, services),
+        ) if model.get("provider") == provider]
+        read = bool(found)
+        models += [model["id"] for model in found if model["id"] not in models]
+    return configured, models, read
+
+
+def _models_address(provider, services, llm_service):
+    try:
+        base = llm_service._openai_compatible_server_url(provider, llm_service.provider_base_url(provider, services))
+    except Exception:
+        return None
+    return _address(f"{base}/v1/models")
+
+
+def options(services):
+    """What the Write Song panel offers, with the defaults it starts from."""
+    llm_service = _llm_service()
+    provider = services.get("llm_provider", "local")
+    configured, models, _ = _models(provider, services, llm_service, listed=True)
+    return {
+        "provider": provider,
+        "models": models,
+        "model": configured,
+        "reasoning": list(reasoning_choices(provider)),
+        "default_reasoning": "default",
+        "max_tokens": default_max_tokens(services),
+    }
+
+
+def validate(body, services, *, answer_tokens):
+    """The choice of one song request, checked before upstream loads the model.
+
+    `answer_tokens` is upstream's max_new_tokens of the request, taken from the
+    body where the caller sent one.
+    """
+    llm_service = _llm_service()
+    provider = services.get("llm_provider", "local")
+    requested = body.get("llm_model")
+    configured, models, read = _models(provider, services, llm_service, listed=False)
+    if requested not in (None, "", configured):
+        # only another model than the configured one costs the provider's list
+        configured, models, read = _models(provider, services, llm_service, listed=True)
+    model = requested or configured
+    if not model and provider != "local":
+        raise SongWriterError(
+            400, "song_writer.no_model",
+            "Choose a model for the selected LLM provider in Settings.",
+            provider=provider,
+        )
+    if model not in models and not read:
+        url = _models_address(provider, services, llm_service)
+        raise SongWriterError(
+            502, "song_writer.models_unreadable",
+            f"Maestro cannot read the list of models of the provider{f' at {url}' if url else ''}, so it cannot "
+            f"check {_echo(model)}. Check the address and key of the provider in Settings, or choose the configured "
+            "model, then write the song again.",
+            provider=provider, url=url, value=_echo(model), allowed=models,
+        )
+    if model not in models:
+        raise SongWriterError(
+            400, "song_writer.invalid_model",
+            "Choose one of the language models the song writer lists.",
+            value=_echo(model), allowed=models,
+        )
+    reasoning = body.get("reasoning") or "default"
+    allowed = reasoning_choices(provider)
+    if reasoning not in allowed:
+        raise SongWriterError(
+            400, "song_writer.invalid_reasoning",
+            "Choose one of the thinking levels the song writer lists.",
+            value=_echo(reasoning), allowed=list(allowed),
+        )
+    if not _whole(answer_tokens):
+        raise SongWriterError(
+            400, "song_writer.invalid_answer_tokens",
+            "max_new_tokens, the length of the song, must be a whole number of at least 1.",
+            value=_echo(answer_tokens), minimum=1,
+        )
+    max_tokens = body.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = default_max_tokens(services)
+    if not _whole(max_tokens, answer_tokens):
+        raise SongWriterError(
+            400, "song_writer.invalid_max_tokens",
+            f"Max tokens must be a whole number of at least {answer_tokens}, the length of the song this music "
+            "model asks for.",
+            value=_echo(max_tokens), minimum=answer_tokens,
+        )
+    return Choice(provider, model, reasoning, max_tokens, answer_tokens, bool(body.get("instrumental")))
+
+
+def _reasoning_arguments(choice, llm_service):
+    """The arguments of llm_service.generate and the provider fields for one thinking level.
+
+    llm_service sends max_new_tokens plus thinking_budget as max_tokens; only
+    Local also receives the thinking budget on its own.
+    """
+    provider, reasoning, max_tokens, answer_tokens = choice.provider, choice.reasoning, choice.max_tokens, choice.answer_tokens
+    entry = llm_service._active_registry_entry() if provider == "local" else {}
+    whole = {"max_new_tokens": max_tokens, "thinking_budget": 0, "enable_thinking": False}
+    # a local model that does not think by default gives the whole limit to the answer
+    if reasoning == "default" and (entry.get("disable_thinking") or entry.get("enable_thinking_by_default") is False):
+        return whole, {}
+    if reasoning == "off":
+        return whole, {"reasoning_effort": "none"} if provider in OPENAI_COMPATIBLE else {}
+    arguments = {"max_new_tokens": answer_tokens, "thinking_budget": max_tokens - answer_tokens}
+    if reasoning == "default":
+        return arguments, {}
+    if provider in OPENAI_COMPATIBLE:
+        return arguments, {"reasoning_effort": reasoning}
+    if provider == "local":
+        allowed = entry.get("reasoning_efforts", llm_service._QWEN_REASONING_EFFORTS)
+        effort = entry.get("reasoning_effort_aliases", {}).get(reasoning, reasoning)
+        if effort not in allowed:
+            effort = LOCAL_EFFORT_FALLBACK.get(effort, effort)
+        arguments.update(enable_thinking=True, reasoning_effort=effort if effort in allowed else None)
+    return arguments, {}
+
+
+def _request_failure(error, choice, llm_service):
+    """The SongWriterError for a request the provider did not answer, or None for any other failure."""
+    import requests
+
+    cause, seen = error, set()
+    while cause is not None and id(cause) not in seen and not isinstance(cause, requests.exceptions.RequestException):
+        seen.add(id(cause))
+        cause = cause.__cause__ or cause.__context__
+    if cause is None or id(cause) in seen:
+        return None
+    figures = {"model": choice.model, "reasoning": choice.reasoning, "max_tokens": choice.max_tokens}
+    if isinstance(cause, requests.exceptions.ReadTimeout):
+        found = re.search(r"read timeout=([0-9.]+)", str(cause))
+        seconds = float(found.group(1)) if found else None
+        seconds = int(seconds) if seconds is not None and seconds.is_integer() else seconds
+        within = f"within {seconds} s" if seconds is not None else "in time"
+        return SongWriterError(
+            504, "song_writer.timeout",
+            f"The language model did not answer {within}. Lower Max tokens or Thinking, or choose a faster model, "
+            "then write the song again.",
+            timeout_seconds=seconds, **figures,
+        )
+    if isinstance(cause, requests.exceptions.ConnectionError):
+        try:
+            url = _address(llm_service._server_url())
+        except Exception:
+            url = None
+        return SongWriterError(
+            502, "song_writer.unreachable",
+            f"Maestro cannot reach the language model{f' at {url}' if url else ''}. Check the address of the "
+            "provider in Settings, then write the song again.",
+            url=url, **figures,
+        )
+    response = getattr(cause, "response", None)
+    if isinstance(cause, requests.exceptions.HTTPError) and response is not None:
+        try:
+            answer = response.json()
+            refusal = answer.get("error") if isinstance(answer, dict) else None
+            refusal = refusal.get("message") if isinstance(refusal, dict) else refusal or answer.get("detail")
+        except Exception:
+            refusal = None
+        refusal = _echo(str(refusal if refusal else response.text or response.reason or "").strip())
+        return SongWriterError(
+            502, "song_writer.provider_error",
+            f"The language model provider refused the request with HTTP {response.status_code}: {refusal}",
+            status=response.status_code, provider_message=refusal, **figures,
+        )
+    return None
+
+
+def _check(raw, metrics, choice, parse):
+    finish_reason = str(metrics.get("finish_reason") or "unknown")
+    figures = {"model": choice.model, "reasoning": choice.reasoning}
+    if metrics.get("truncated"):
+        limit = metrics.get("request_max_tokens") or choice.max_tokens
+        thinking = metrics.get("reasoning_tokens")
+        spent = f", {thinking} of them for thinking," if isinstance(thinking, int) else ""
+        raise SongWriterError(
+            422, "song_writer.truncated",
+            f"The model stopped at its limit of {limit} tokens{spent} before the song was complete. "
+            "Raise Max tokens or lower Thinking, then write the song again.",
+            max_tokens=limit, reasoning_tokens=thinking, answer_tokens=metrics.get("answer_tokens"),
+            finish_reason=finish_reason, **figures,
+        )
+    # upstream's own reading of the answer; without either section it keeps the
+    # whole answer as lyrics
+    text = str(raw or "").strip()
+    style, lyrics = parse(raw, False)
+    missing = [] if style else ["STYLE"]
+    if not choice.instrumental and (not lyrics or (not style and lyrics == text)):
+        missing.append("LYRICS")
+    if missing:
+        raise SongWriterError(
+            502, "song_writer.no_sections",
+            f"The model answered without the {' and '.join(f'[{name}]' for name in missing)} the song needs. "
+            "Write the song again, or choose another model.",
+            missing=missing, finish_reason=finish_reason, answer_characters=len(text), **figures,
+        )
+
+
+def writer(choice, parse):
+    """llm_service.generate for one song request, with the choice `validate` checked.
+
+    `parse` is upstream's _parse_song_output. Upstream's arguments pass
+    through, its max_new_tokens is the choice's answer_tokens.
+    """
+    llm_service = _llm_service()
+
+    def generate(**arguments):
+        arguments.pop("max_new_tokens", None)
+        reasoning_arguments, fields = _reasoning_arguments(choice, llm_service)
+        _thread.provider_fields = {**fields, "model": choice.model}
+        _thread.metrics = {}
+        try:
+            raw = llm_service.generate(**arguments, **reasoning_arguments)
+            metrics = dict(_thread.metrics)
+        except Exception as error:
+            failure = _request_failure(error, choice, llm_service)
+            if failure is None:
+                raise
+            raise failure from error
+        finally:
+            _thread.provider_fields = None
+        _check(raw, metrics, choice, parse)
+        return raw
+
+    return generate

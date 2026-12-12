@@ -4,4 +4,7 @@
 ARG MAESTRO_IMAGE=mwaeckerlin/maestro
 FROM ${MAESTRO_IMAGE}
 COPY check_runtime.py /tests/check_runtime.py
+# the file list of huggingface.co/api/models/ResembleAI/chatterbox/tree/main,
+# recorded 2026-12-12
+COPY chatterbox-tree.json /tests/chatterbox-tree.json
 ENTRYPOINT ["/opt/maestro/venv/bin/python", "/tests/check_runtime.py"]

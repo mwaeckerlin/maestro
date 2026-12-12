@@ -1,6 +1,13 @@
-# E2E stack for the base path, without a GPU:
+# E2E stack for the base path and Write Song, without a GPU:
 #   harness     -> the image under test serving its built interface behind
-#                  maestro_serve's ForwardedPrefix (tests/e2e/harness)
+#                  maestro_serve's ForwardedPrefix, and its own song writer
+#                  (tests/e2e/harness)
+#   fake-llm    -> the remote language model address of the song writer: a
+#                  relay to LiteLLM, and a model for forced truncation, missing
+#                  sections and timeouts (tests/e2e/fake-llm)
+#   litellm     -> LiteLLM with the models chat and chat-large
+#                  (tests/e2e/litellm)
+#   ollama      -> qwen3:0.6b on the CPU behind LiteLLM (tests/e2e/ollama)
 #   proxy       -> Traefik with the route of the Swarm deployment:
 #                  /spark-test/maestro stripped and forwarded to the harness
 #   test-runner -> pytest with Playwright/Chromium
@@ -36,6 +43,51 @@ services:
       args:
         MAESTRO_IMAGE: ${E2E_APP_IMAGE:?run the stack through tests/run-e2e.sh}
     pull_policy: build
+    environment:
+      FAKE_LLM_KEY: &llm-key sk-e2e-synthetic-key
+    depends_on:
+      fake-llm:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+
+  # the remote language model address of Write Song, with a synthetic key:
+  # /relay to LiteLLM, /v1 for the forced cases (tests/e2e/fake-llm)
+  fake-llm:
+    labels: *labels
+    image: ${E2E_FAKE_LLM_IMAGE:?run the stack through tests/run-e2e.sh}
+    build:
+      context: fake-llm
+    pull_policy: build
+    environment:
+      FAKE_LLM_KEY: *llm-key
+      RELAY_URL: http://litellm:4000
+
+  # LiteLLM as on the cluster, without a database: the master key is the
+  # synthetic key, and LiteLLM requires it to start with sk-
+  litellm:
+    labels: *labels
+    image: ${E2E_LITELLM_IMAGE:?run the stack through tests/run-e2e.sh}
+    build:
+      context: litellm
+    pull_policy: build
+    environment:
+      LITELLM_MASTER_KEY: *llm-key
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=5)"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  ollama:
+    labels: *labels
+    image: ${E2E_OLLAMA_IMAGE:?run the stack through tests/run-e2e.sh}
+    build:
+      context: ollama
+    pull_policy: build
 
   proxy:
     labels: *labels
@@ -60,7 +112,9 @@ services:
       PROXY_URL: http://proxy
       PREFIX: /spark-test/maestro
       HARNESS_URL: http://harness:42003
-    command: ["pytest", "-v", "--tb=short", "-W", "error", "-p", "no:cacheprovider"]
+      FAKE_LLM_URL: http://fake-llm:8000
+    # -rP prints what passed tests wrote: the thinking measured on the real model
+    command: ["pytest", "-v", "-rP", "--tb=short", "-W", "error", "-p", "no:cacheprovider"]
 
 networks:
   default:

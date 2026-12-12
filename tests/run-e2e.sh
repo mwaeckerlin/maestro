@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Base path e2e suite: the built interface of the image behind Traefik with the
-# prefix route of the Swarm deployment, driven by Chromium. Builds the image
-# under test itself, from the cache of `npm run build`; no GPU.
+# prefix route of the Swarm deployment, driven by Chromium, and Write Song
+# against LiteLLM with qwen3:0.6b on the CPU. Builds the image under test
+# itself, from the cache of `npm run build`; no GPU.
 # Usage: bash tests/run-e2e.sh [pytest-args...]
 set -euo pipefail
 
@@ -12,13 +13,13 @@ cd "$(dirname "$0")/.."
 # every run owns its compose project, its images and its owner label, so another
 # checkout or run is neither stopped nor deprived of its volumes and images
 export E2E_OWNER="maestro-e2e-$$-$(date +%s)"
-export COMPOSE_PROJECT_NAME="$E2E_OWNER" E2E_HARNESS_IMAGE="$E2E_OWNER-harness" E2E_PROXY_IMAGE="$E2E_OWNER-proxy" E2E_RUNNER_IMAGE="$E2E_OWNER-runner" E2E_APP_IMAGE="$E2E_OWNER-app"
+export COMPOSE_PROJECT_NAME="$E2E_OWNER" E2E_HARNESS_IMAGE="$E2E_OWNER-harness" E2E_PROXY_IMAGE="$E2E_OWNER-proxy" E2E_RUNNER_IMAGE="$E2E_OWNER-runner" E2E_APP_IMAGE="$E2E_OWNER-app" E2E_FAKE_LLM_IMAGE="$E2E_OWNER-fake-llm" E2E_LITELLM_IMAGE="$E2E_OWNER-litellm" E2E_OLLAMA_IMAGE="$E2E_OWNER-ollama"
 
 # every container of the project carries this run's owner; a failed listing and a
 # container without an owner count as not owned, and the resources stay
 owned() { owned_by maestro.e2e-owner "$E2E_OWNER"; }
 stack_down() { docker compose -f "$COMPOSE" down -v --remove-orphans > /dev/null 2>&1; }
-trap 'finish maestro.e2e-owner "$E2E_OWNER" "$E2E_HARNESS_IMAGE" "$E2E_PROXY_IMAGE" "$E2E_RUNNER_IMAGE" "$E2E_APP_IMAGE"' EXIT
+trap 'finish maestro.e2e-owner "$E2E_OWNER" "$E2E_HARNESS_IMAGE" "$E2E_PROXY_IMAGE" "$E2E_RUNNER_IMAGE" "$E2E_APP_IMAGE" "$E2E_FAKE_LLM_IMAGE" "$E2E_LITELLM_IMAGE" "$E2E_OLLAMA_IMAGE"' EXIT
 owned || exit 1
 
 echo "==> Building the image under test and the test stack..."
@@ -34,7 +35,7 @@ docker compose -f "$COMPOSE" run --rm test-runner "$@" || EXIT=$?
 
 if [[ $EXIT -ne 0 ]]; then
     echo "==> Collecting logs on failure..."
-    docker compose -f "$COMPOSE" logs harness proxy 2>&1 | tail -120
+    docker compose -f "$COMPOSE" logs harness proxy fake-llm litellm ollama 2>&1 | tail -200
 fi
 
 exit $EXIT

@@ -1,0 +1,13 @@
+# The language models of the song writer tests: both names serve qwen3:0.6b of
+# tests/e2e/ollama, so a chosen model reaches LiteLLM under its own name.
+model_list:
+  - model_name: chat
+    litellm_params:
+      model: ollama_chat/qwen3:0.6b
+      api_base: http://ollama:11434
+  - model_name: chat-large
+    litellm_params:
+      model: ollama_chat/qwen3:0.6b
+      api_base: http://ollama:11434
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

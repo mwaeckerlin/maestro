@@ -1,3 +1,6 @@
 harness
 proxy
+fake-llm
+litellm
+ollama
 docker-compose.yml

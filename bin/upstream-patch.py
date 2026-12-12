@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Change the upstream source where Maestro offers no setting for what the image needs.
+
+Usage, from the root of the upstream source:
+
+    upstream-patch.py launch   the API in app/launch.py
+    upstream-patch.py ui       the Write Song panel in ui/src
+
+launch: every call that loads or calls the language model synchronously in an
+async function of launch.py, the route handlers and the helpers they await,
+runs in a worker thread through in_thread of app/maestro_off_loop.py, so the
+server answers other requests meanwhile; the handlers upstream already runs in
+a worker thread (_interactive_enhancement_slot) stay as they are. Both song
+writers, Write Song and the Director's music track, check the choice of the
+request with maestro_song_writer.validate before they load the model, call
+maestro_song_writer.writer instead of llm_service.generate and pass its
+SongWriterError on; the route /api/v1/llm/write-song/options follows Write
+Song. The pre-download of Settings fetches the family files of a model without
+checkpoint URLs, such as chatterbox, as wgp.load_models does, and its readiness
+check finds them through maestro_model_files.family_files_present.
+
+ui: the Write Song panel shows the song writer settings of
+ui/src/components/Sidebar/SongWriterSettings.tsx, and writeSong and
+generateMusic of the API client send their requests with the stored choice
+through ui/src/lib/songWriter.ts.
+
+The places are found in the syntax tree of launch.py, so the patch follows
+upstream's changes to them; a step that finds no place, or more than one, stops
+the build with the name of the step.
+"""
+import ast
+import sys
+from pathlib import Path
+
+LAUNCH = Path("app/launch.py")
+SERVICES = Path("app/services")
+# upstream's own decorator that runs a handler in a worker thread
+UPSTREAM_OFF_LOOP = "_interactive_enhancement_slot"
+IN_THREAD = "_maestro_in_thread"
+IMPORTS = (
+    f"from maestro_off_loop import in_thread as {IN_THREAD}",
+    "import maestro_song_writer as _maestro_song_writer",
+    "import maestro_model_files as _maestro_model_files",
+)
+# the pre-download of Settings and its readiness check
+MODEL_DOWNLOAD = "_download_model_files"
+MODEL_READY = "_check_model_downloaded"
+FAMILY_DOWNLOAD = (
+    "{indent}if not any({files}):\n"
+    "{indent}    # as wgp.load_models: a model without checkpoint URLs downloads the files of its family handler\n"
+    "{indent}    wgp.download_models(\"\", {model_type}, 0, -1)\n"
+)
+FAMILY_READY = "_maestro_model_files.family_files_present(wgp, {model_type})"
+# calls that run their callable argument outside the event loop
+OFFLOADING_CALLS = {"to_thread", "run_in_threadpool", "run_in_executor", "submit", "Thread", "create_task", IN_THREAD}
+# where a call of the language model starts: loading it and generating with it
+LLM_ENTRIES = {("services.llm_service", "generate"), ("services.llm_service", "generate_streaming"),
+               ("services.llm_service", "load_model")}
+SONG_WRITERS = ("llm_write_song", "director_generate_music")
+SERVICES_SETTINGS = 'enhancement_settings(wgp.server_config.get("services", {}))'
+CHOICE = "_maestro_song_choice"
+# upstream's max_new_tokens of the request is the length of the song
+VALIDATE = f"{CHOICE} = _maestro_song_writer.validate(body, {SERVICES_SETTINGS}, answer_tokens={{answer}})\n"
+WRITER = f"_maestro_song_writer.writer({CHOICE}, _parse_song_output)"
+LOADER = "_ensure_llm_loaded"
+OPTIONS_ROUTE = '''
+
+@api.get("/api/v1/llm/write-song/options")
+def llm_write_song_options():
+    """The language models, thinking levels and token limit the Write Song panel offers."""
+    return _maestro_song_writer.options(enhancement_settings(wgp.server_config.get("services", {})))
+'''
+SONG_WRITER_ERROR = "except _maestro_song_writer.SongWriterError:\n{indent}    raise\n"
+
+
+def fail(message):
+    raise SystemExit(f"upstream-patch: {message}")
+
+
+def read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as error:
+        fail(f"cannot read {path}: {error}")
+
+
+# --- the language model calls of the API ---------------------------------------
+
+
+def module_sources(launch_source):
+    """Every module the call graph follows: launch.py and app/services, by import name."""
+    sources = {"launch": launch_source}
+    for path in sorted(SERVICES.rglob("*.py")):
+        parts = path.relative_to("app").with_suffix("").parts
+        name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+        sources[name] = read(path)
+    trees = {}
+    for name, source in sources.items():
+        try:
+            trees[name] = ast.parse(source)
+        except SyntaxError as error:
+            # a module the call graph cannot read could hide a call of the model
+            fail(f"{name} does not parse ({error.msg}, line {error.lineno}), so its calls of the model are unknown")
+    return trees
+
+
+def imported_names(tree, trees):
+    """Module aliases and imported functions of a module, both resolved to the module they come from."""
+    modules, functions = {}, {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if f"{node.module}.{alias.name}" in trees:
+                    modules[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                elif node.module in trees:
+                    functions[alias.asname or alias.name] = (node.module, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in trees:
+                    modules[alias.asname or alias.name.split(".")[-1]] = alias.name
+    return modules, functions
+
+
+def call_name(call):
+    function = call.func
+    return function.attr if isinstance(function, ast.Attribute) else getattr(function, "id", None)
+
+
+def call_targets(module, call, scope):
+    modules, functions, local = scope
+    function = call.func
+    if isinstance(function, ast.Name):
+        if function.id in local:
+            return [(module, function.id)]
+        if function.id in functions:
+            return [functions[function.id]]
+    elif isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name) and function.value.id in modules:
+        return [(modules[function.value.id], function.attr)]
+    return []
+
+
+def loop_calls(module, function, scope):
+    """The calls a function makes itself, outside nested functions and outside offloading calls."""
+    calls = []
+
+    def visit(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Call):
+            calls.extend((node.lineno, target) for target in call_targets(module, node, scope))
+            if call_name(node) in OFFLOADING_CALLS:
+                return
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for statement in function.body:
+        visit(statement)
+    return calls
+
+
+def llm_callers(trees):
+    """Every function that loads or calls the language model in its own thread, by (module, name)."""
+    graph, scopes = {}, {}
+    for module, tree in trees.items():
+        modules, functions = imported_names(tree, trees)
+        local = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        scopes[module] = (modules, functions, local)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                graph[(module, node.name)] = {target for _, target in loop_calls(module, node, scopes[module])}
+    callers = set(LLM_ENTRIES)
+    grown = True
+    while grown:
+        grown = False
+        for key, targets in graph.items():
+            if key not in callers and targets & callers:
+                callers.add(key)
+                grown = True
+    return callers, scopes
+
+
+def decorator_names(function):
+    names = []
+    for decorator in function.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        names.append(target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None))
+    return names
+
+
+def blocking_calls(trees):
+    """The synchronous calls that load or call the language model on the event loop.
+
+    Every (async function of launch.py, call) where the call runs in the function
+    itself, outside nested functions and offloading calls, and reaches the model.
+    An awaited async function is no such call: its own calls are listed under it.
+    """
+    callers, scopes = llm_callers(trees)
+    asynchronous = {(name, node.name) for name, tree in trees.items() for node in tree.body
+                    if isinstance(node, ast.AsyncFunctionDef)}
+    found = []
+    for function in trees["launch"].body:
+        if not isinstance(function, ast.AsyncFunctionDef) or UPSTREAM_OFF_LOOP in decorator_names(function):
+            continue
+
+        def visit(node, inside_generator):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                return
+            inside_generator = inside_generator or isinstance(node, ast.GeneratorExp)
+            if isinstance(node, ast.Call):
+                targets = call_targets("launch", node, scopes["launch"])
+                if any(target in callers and target not in asynchronous for target in targets):
+                    if inside_generator:
+                        # an await there would turn the generator asynchronous
+                        fail(f"{function.name} in {LAUNCH} calls the model inside a generator expression "
+                             f"(line {node.lineno}), which cannot wait for a worker thread")
+                    found.append((function, node))
+                if call_name(node) in OFFLOADING_CALLS:
+                    return
+            for child in ast.iter_child_nodes(node):
+                visit(child, inside_generator)
+
+        for statement in function.body:
+            visit(statement, False)
+    return found
+
+
+# --- editing launch.py -----------------------------------------------------------
+
+
+class Edits:
+    """Replacements of source ranges, given in line and UTF-8 column positions of the original."""
+
+    def __init__(self, source):
+        self.lines = source.splitlines(keepends=True)
+        self.data = source.encode("utf-8")
+        self.edits = []
+
+    def offset(self, line, column):
+        return sum(len(text.encode("utf-8")) for text in self.lines[:line - 1]) + column
+
+    def text(self, start, end):
+        """The original source between two (line, column) positions."""
+        return self.data[self.offset(*start):self.offset(*end)].decode("utf-8")
+
+    def replace(self, start, end, text):
+        self.edits.append((self.offset(*start), self.offset(*end), text))
+
+    def insert_line(self, line, text):
+        position = self.offset(line, 0)
+        self.edits.append((position, position, text))
+
+    def apply(self):
+        edits = sorted(self.edits, key=lambda edit: (edit[0], edit[1]))
+        for (_, end, _), (start, _, _) in zip(edits, edits[1:]):
+            if start < end:
+                fail(f"two changes of {LAUNCH} overlap; a call of the model inside another one is not supported")
+        data = self.data
+        for start, end, text in reversed(edits):
+            data = data[:start] + text.encode("utf-8") + data[end:]
+        return data.decode("utf-8")
+
+
+def function_named(tree, name):
+    found = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name]
+    if len(found) != 1:
+        fail(f"launch.py has {len(found)} functions {name}, expected one")
+    return found[0]
+
+
+def generate_references(function):
+    """Every llm_service.generate in a function, called or handed on."""
+    return [
+        node for node in ast.walk(function)
+        if isinstance(node, ast.Attribute) and node.attr == "generate"
+        and isinstance(node.value, ast.Name) and node.value.id == "llm_service"
+    ]
+
+
+def indentation(lines, line):
+    text = lines[line - 1]
+    return text[:len(text) - len(text.lstrip())]
+
+
+def patch_launch():
+    source = read(LAUNCH)
+    if IMPORTS[0] in source:
+        fail(f"{LAUNCH} is patched already")
+    trees = module_sources(source)
+    tree = trees["launch"]
+    edits = Edits(source)
+
+    first_import = next((node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                         and not (isinstance(node, ast.ImportFrom) and node.module == "__future__")), None)
+    if first_import is None:
+        fail(f"{LAUNCH} has no import to put the song writer's imports beside")
+    edits.insert_line(first_import.lineno, "".join(f"{line}\n" for line in IMPORTS))
+
+    writers = {name: function_named(tree, name) for name in SONG_WRITERS}
+    # the song writers call writer() where upstream calls llm_service.generate
+    written = set()
+    for name, function in writers.items():
+        references = generate_references(function)
+        if not references:
+            fail(f"{name} in {LAUNCH} no longer calls llm_service.generate")
+        written |= {id(node) for node in references}
+
+    calls = blocking_calls(trees)
+    if not calls:
+        fail(f"{LAUNCH} has no async function that calls the language model on the event loop")
+    for function, call in calls:
+        start, end = (call.lineno, call.col_offset), (call.end_lineno, call.end_col_offset)
+        if id(call.func) in written:
+            # llm_service.generate(...) of a song writer: writer(...)(...) in the thread
+            text = WRITER + edits.text((call.func.end_lineno, call.func.end_col_offset), end)
+            written.discard(id(call.func))
+        else:
+            text = edits.text(start, end)
+        edits.replace(start, end, f"(await {IN_THREAD}(lambda: {text}))")
+    # llm_service.generate handed to a thread, as the Director's music track does
+    for function in writers.values():
+        for node in generate_references(function):
+            if id(node) in written:
+                edits.replace((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), WRITER)
+
+    for name, function in writers.items():
+        # the choice is checked before upstream loads the model
+        loaders = [node for node in ast.walk(function) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                   and call_name(node.value) == LOADER]
+        if len(loaders) != 1:
+            fail(f"{name} in {LAUNCH} calls {LOADER}() {len(loaders)} times, expected once")
+        answers = [keyword.value for node in ast.walk(function) if isinstance(node, ast.Call)
+                   and any(id(part) in {id(reference) for reference in generate_references(function)}
+                           for part in (node.func, *node.args[:1]))
+                   for keyword in node.keywords if keyword.arg == "max_new_tokens"]
+        if len(answers) != 1:
+            fail(f"{name} in {LAUNCH} hands llm_service.generate {len(answers)} max_new_tokens, expected one")
+        answer = edits.text((answers[0].lineno, answers[0].col_offset), (answers[0].end_lineno, answers[0].end_col_offset))
+        edits.insert_line(loaders[0].lineno, indentation(edits.lines, loaders[0].lineno) + VALIDATE.replace("{answer}", answer))
+        # the song writer's own errors reach the browser with their code
+        tries = [node for node in ast.walk(function)
+                 if isinstance(node, ast.Try) and any(generate_references(statement) for statement in node.body)]
+        if len(tries) != 1 or not tries[0].handlers:
+            fail(f"{name} in {LAUNCH} no longer calls llm_service.generate inside exactly one try with an except")
+        first_handler = tries[0].handlers[0]
+        indent = indentation(edits.lines, first_handler.lineno)
+        edits.insert_line(first_handler.lineno, indent + SONG_WRITER_ERROR.format(indent=indent))
+
+    edits.insert_line(writers["llm_write_song"].end_lineno + 1, OPTIONS_ROUTE)
+    patch_family_downloads(tree, edits)
+
+    patched = edits.apply()
+    remaining = blocking_calls({**trees, "launch": ast.parse(patched)})
+    if remaining:
+        fail("calls of the language model still run on the event loop in: "
+             + ", ".join(sorted({function.name for function, _ in remaining})))
+    LAUNCH.write_text(patched, encoding="utf-8")
+    moved = list(dict.fromkeys(function.name for function, _ in calls))
+    print(f"upstream-patch: {LAUNCH}: model calls in worker threads: {', '.join(moved)}", flush=True)
+    print(f"upstream-patch: {LAUNCH}: song writer in {', '.join(SONG_WRITERS)}, route /api/v1/llm/write-song/options",
+          flush=True)
+    print(f"upstream-patch: {LAUNCH}: family files of a model without checkpoint URLs in {MODEL_DOWNLOAD}, {MODEL_READY}",
+          flush=True)
+
+
+def patch_family_downloads(tree, edits):
+    """A model without checkpoint URLs, such as chatterbox: pre-download and readiness check through its family files.
+
+    The pre-download skips every empty file name, so it never asks the family
+    handler for its files, as wgp.load_models does with download_models("",
+    ...); the readiness check calls a model without checkpoint URLs missing.
+    """
+    download = function_named(tree, MODEL_DOWNLOAD)
+    model_type = download.args.args[0].arg
+    loops = [node for node in download.body if isinstance(node, ast.For) and any(
+        isinstance(call, ast.Call) and call_name(call) == "download_models" for call in ast.walk(node))]
+    if len(loops) != 1:
+        fail(f"{MODEL_DOWNLOAD} in {LAUNCH} has {len(loops)} loops that call download_models, expected one")
+    files = loops[0].iter
+    if not (isinstance(files, ast.Call) and call_name(files) == "zip" and files.args and isinstance(files.args[0], ast.Name)):
+        fail(f"{MODEL_DOWNLOAD} in {LAUNCH} no longer loops over zip(<file list>, ...) (line {loops[0].lineno})")
+    indent = indentation(edits.lines, loops[0].lineno)
+    edits.insert_line(loops[0].end_lineno + 1,
+                      FAMILY_DOWNLOAD.format(indent=indent, files=files.args[0].id, model_type=model_type))
+
+    ready = function_named(tree, MODEL_READY)
+    missing = [node.body[0].value for node in ast.walk(ready)
+               if isinstance(node, ast.If) and isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
+               and isinstance(node.test.operand, ast.Name) and node.test.operand.id == "groups"
+               and len(node.body) == 1 and isinstance(node.body[0], ast.Return)
+               and isinstance(node.body[0].value, ast.Constant) and node.body[0].value.value is False]
+    if len(missing) != 1:
+        fail(f"{MODEL_READY} in {LAUNCH} has {len(missing)} places 'if not groups: return False', expected one")
+    edits.replace((missing[0].lineno, missing[0].col_offset), (missing[0].end_lineno, missing[0].end_col_offset),
+                  FAMILY_READY.format(model_type=ready.args.args[0].arg))
+
+
+# --- the Write Song panel ------------------------------------------------------------
+
+UI_EDITS = {
+    "ui/src/api/client.ts": (
+        ("import { getJson } from './readRequest'\n",
+         "import { getJson } from './readRequest'\n"
+         "import { requestDirectorMusic, requestSong, type SongWriteParams } from '../lib/songWriter'\n"),
+        ("""export async function writeSong(params: {
+  description: string
+  instrumental?: boolean
+  duration_seconds?: number
+  seed?: number
+  reference_image_path?: string
+  model_type?: string
+}): Promise<{ style: string; lyrics: string; raw: string }> {
+  const res = await fetch(`${BASE}/api/v1/llm/write-song`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Song writing failed' }))
+    throw new Error(err.detail || 'Song writing failed')
+  }
+  return res.json()
+}
+""",
+         """export async function writeSong(params: SongWriteParams): Promise<{ style: string; lyrics: string; raw: string }> {
+  return requestSong(`${BASE}/api/v1/llm/write-song`, params)
+}
+"""),
+        ("""}): Promise<{ audio_path: string; filename: string; style: string; lyrics: string; job_id?: string | null }> {
+  const res = await fetch(`${BASE}/api/v1/director/generate-music`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Music generation failed' }))
+    throw new Error(err.detail || 'Music generation failed')
+  }
+  return res.json()
+}
+""",
+         """}): Promise<{ audio_path: string; filename: string; style: string; lyrics: string; job_id?: string | null }> {
+  return requestDirectorMusic(`${BASE}/api/v1/director/generate-music`, params)
+}
+"""),
+    ),
+    "ui/src/components/Sidebar/MusicControls.tsx": (
+        ("import { Yue2Controls } from './Yue2Controls'\n",
+         "import { Yue2Controls } from './Yue2Controls'\n"
+         "import { SongWriterSettings, useSongWriter } from './SongWriterSettings'\n"
+         "import { songWriterErrorDetail } from '../../lib/songWriter'\n"),
+        ("  const [writeError, setWriteError] = useState<string | null>(null)\n",
+         "  const [writeError, setWriteError] = useState<string | null>(null)\n"
+         "  const [writeDetail, setWriteDetail] = useState<string | null>(null)\n"
+         "  const songWriter = useSongWriter()\n"),
+        # api.writeSong sends the stored choice, the one the panel shows
+        ("    setWriteError(null)\n    try {\n      const r = await api.writeSong({\n",
+         "    setWriteError(null)\n    setWriteDetail(null)\n    try {\n      const r = await api.writeSong({\n"),
+        ("      setWriteError(e instanceof Error ? e.message : 'Song writing failed')\n",
+         "      setWriteError(e instanceof Error ? e.message : 'Song writing failed')\n"
+         "      setWriteDetail(songWriterErrorDetail(e))\n"),
+        ("        <button\n          onClick={handleWriteSong}\n",
+         "        <SongWriterSettings writer={songWriter} />\n        <button\n          onClick={handleWriteSong}\n"),
+        ("        {writeError && <p className=\"text-[10px] text-red-400 leading-snug\">{writeError}</p>}\n",
+         "        {writeError && <p role=\"alert\" className=\"text-[10px] text-red-400 leading-snug\">{writeError}</p>}\n"
+         "        {writeDetail && <details className=\"text-[10px] text-text-muted\">"
+         "<summary className=\"cursor-pointer\">Technical details</summary>"
+         "<pre className=\"whitespace-pre-wrap\">{writeDetail}</pre></details>}\n"),
+    ),
+}
+UI_FILES = ("ui/src/lib/songWriter.ts", "ui/src/components/Sidebar/SongWriterSettings.tsx")
+
+
+def patch_ui():
+    for path in UI_FILES:
+        if not Path(path).is_file():
+            fail(f"{path} is missing; the Dockerfile copies it from patch/ui before this step")
+    for path, replacements in UI_EDITS.items():
+        text = read(path)
+        for old, new in replacements:
+            count = text.count(old)
+            if count != 1:
+                fail(f"{path} contains {count} times, expected once: {old.splitlines()[0].strip()}")
+            text = text.replace(old, new)
+        Path(path).write_text(text, encoding="utf-8")
+        print(f"upstream-patch: {path}: {len(replacements)} changes", flush=True)
+
+
+def main(argv):
+    actions = {"launch": patch_launch, "ui": patch_ui}
+    if len(argv) != 2 or argv[1] not in actions:
+        fail(f"usage: {argv[0]} {'|'.join(actions)}")
+    actions[argv[1]]()
+
+
+if __name__ == "__main__":
+    main(sys.argv)

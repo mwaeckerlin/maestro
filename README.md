@@ -16,7 +16,9 @@ The image is a production service image and runs directly. It is built on [mwaec
 
 Maestro downloads a model the first time it is used and keeps it in the model directory.
 
-Open the URL supplied by the administrator. Use Studio for image, video and audio generation, Director for productions, and Editor for the timeline. The upstream [Studio guide](https://github.com/Blizaine/Maestro/blob/main/docs/Studio-controls.md), [Director guide](https://github.com/Blizaine/Maestro/blob/main/docs/Director-controls.md) and [user guides](https://github.com/Blizaine/Maestro/blob/main/docs/README.md) explain the model-specific controls and workflows.
+Open the URL supplied by the administrator. Use Studio for image, video and audio generation, Director for productions, and Editor for the timeline.
+
+In Studio › Audio › Music, «Write Song» has the language model write Style and Lyrics from your description. The panel «Song writer» above the button chooses the language model, how much it thinks («Model's default», «Off», «Low», «Medium», «High») and «Max tokens», the limit of thinking and song together, which the model divides between them. A song needs about 1024 tokens, so more thinking needs a higher limit and more time. Your browser keeps the choice for the next song, and the Director's «Write Song» and music track use it as well. Where no song comes back, the panel names the cause with its code and figures; where the model stopped at Max tokens before the song was complete, these are the limit and, where the provider reports them, the tokens the thinking used: raise Max tokens or lower Thinking. LiteLLM in front of Ollama reports no thinking tokens. The upstream [Studio guide](https://github.com/Blizaine/Maestro/blob/main/docs/Studio-controls.md), [Director guide](https://github.com/Blizaine/Maestro/blob/main/docs/Director-controls.md) and [user guides](https://github.com/Blizaine/Maestro/blob/main/docs/README.md) explain the model-specific controls and workflows.
 
 ## Administration
 
@@ -64,6 +66,14 @@ MAESTRO_CONFIG='{"profile":4,"video_profile":4,"image_profile":4,"vae_config":3,
 - `video_profile`, `image_profile` (and the legacy `profile`) — the mmgp memory profile: `1` HighRAM_HighVRAM … `4` LowRAM_LowVRAM (offloading) … `5` VerylowRAM_LowVRAM
 - `vae_config` — `0` automatic, `1` full, `2` medium tiling, `3` aggressive tiling
 - `services.auto_performance: false` — Maestro keeps these values instead of re-tuning them after an update
+
+The song writer of «Write Song» and of the Director's music track takes its default of Max tokens from `services.song_writer_max_tokens`, a whole number of at least 1, 12288 where it is not set:
+
+```bash
+MAESTRO_CONFIG='{"services":{"song_writer_max_tokens":12288}}'
+```
+
+Trade-off: Maestro waits 600 seconds for an answer of the language model, then the panel reports `song_writer.timeout`. A remote Qwen 35B-A3B measured 784 tokens in 31 seconds, so 12288 tokens take about 490 seconds; a higher default on a model of that speed ends in the timeout instead of a song, a lower one leaves less thinking before the song. The user can change Max tokens for each song.
 
 ### API keys
 
@@ -142,25 +152,53 @@ GitHub Actions builds the image and publishes it on Docker Hub on every push to 
 1. **Docs contract** (`tests/docs-contract.sh`) — every feature has a test, no test is skipped.
 2. **Pipeline contract** (`tests/pipeline-contract.sh`): no npm script of the tests builds an image.
 3. **Compose contract** (`tests/compose-contract.sh`): the published port takes its host address from `BIND_ADDRESS` and is on every address while it is unset.
-4. **Upstream layout contract** (`tests/upstream-contract.sh`): the helper finds `launcher_profile.js` where upstream keeps it now and where it kept it before.
+4. **Upstream layout contract** (`tests/upstream-contract.sh`): the helper finds `launcher_profile.js` where upstream keeps it now and where it kept it before, and `bin/upstream-patch.py` patches a sample source, stops with the file and line where a place it edits changed or the readiness check of a download lacks its place, and stops on a module it cannot read.
 5. **Image contract** (`tests/image-contract.sh`) — no shell, no busybox, no perl in the image.
-6. **Runtime contract** (`tests/runtime/check_runtime.py`, inside the image) — the upstream Python and PyTorch builds, every requirement installed and importable, ffmpeg, gcc, git and ldconfig without a shell, and the launcher.
+6. **Runtime contract** (`tests/runtime/check_runtime.py`, inside the image) — the upstream Python and PyTorch builds, every requirement installed and importable, ffmpeg, gcc, git and ldconfig without a shell, the launcher, every call of the language model in the API in a worker thread, what the song writer sends for each thinking level, and the download of chatterbox against the recorded file list of its Hugging Face repository.
 7. **Start contract** (`tests/run-start.sh`) — the image started with the `docker run` above, without a GPU. Maestro needs an NVIDIA GPU to start: upstream's `app/wgp.py` calls `torch.cuda.get_device_capability()` while it is imported, and without a driver the start ends with «Found no NVIDIA driver», measured on an amd64 host without a GPU. The contract passes when the start gets through the volumes, `MAESTRO_CONFIG` and the import of the engine and stops at exactly that point.
-8. **Base path e2e** (`tests/e2e/`) — the interface of the image behind Traefik with a stripped prefix, driven by Chromium. A harness serves the real interface and answers the test requests.
+8. **Base path and song writer e2e** (`tests/e2e/`) — the interface of the image behind Traefik with a stripped prefix, driven by Chromium. A harness serves the real interface, answers the test requests and runs both song writers of the image's `launch.py`, Write Song and the Director's music track, against [LiteLLM] with `qwen3:0.6b` on [Ollama], on the CPU; the test prints the thinking tokens each thinking level costs. A truncated song, an answer without sections and a timeout come from `tests/e2e/fake-llm`, an OpenAI-compatible model that thinks before it answers, because a real model does not produce them on demand.
 
-The running Maestro server is not measured: it needs an NVIDIA GPU, and no build host or runner has one. The start contract covers the start up to the question for the GPU, the e2e suite covers the interface.
+The running Maestro server is not measured: it needs an NVIDIA GPU, and no build host or runner has one. The start contract covers the start up to the question for the GPU, the e2e suite covers the interface and the song writer.
 
 ## Internals
 
 ### Build stages
 
 1. **`build`** — `mwaeckerlin/ubuntu-very-base` with the build tools, [uv], the upstream source (`MAESTRO_SOURCE`, fetched by BuildKit, which compares the remote commit on every build) and the virtual environment with upstream's Python version.
-2. **`install`** — the steps of upstream's `install.js`: `requirements.txt`, PyTorch with xformers and Triton from `torch.js`, the optional acceleration and GGUF kernels, `maestro-seedvc`, the React interface built with relative asset URLs and the base path script. `bin/upstream-install.py` reads every version from the launcher files, so no version number is written in this repository. `bin/collect-runtime.py` then collects the shared libraries of every binary, ffmpeg, git and gcc into the directory the final stage copies, and refuses a result that contains a shell.
+2. **`install`** — the steps of upstream's `install.js`: `requirements.txt`, PyTorch with xformers and Triton from `torch.js`, the optional acceleration and GGUF kernels, `maestro-seedvc`, the React interface with the [upstream patches](#upstream-patches), type-checked and built with relative asset URLs and the base path script, and the patches of `launch.py`. `bin/upstream-install.py` reads every version from the launcher files, so no version number is written in this repository. `bin/collect-runtime.py` then collects the shared libraries of every binary, ffmpeg, git and gcc into the directory the final stage copies, and refuses a result that contains a shell.
 3. **final** — `mwaeckerlin/ubuntu-scratch` with that directory, the Python runtime and the read-only Maestro source.
+
+### Upstream patches
+
+Maestro offers no setting for two things the image needs, and its download in Settings › Enabled Models misses chatterbox, so `bin/upstream-patch.py` changes the upstream source at build time:
+
+- **`launch`** — every synchronous call that loads or calls the language model in an async function of `launch.py`, a route handler or a helper it awaits, itself or through other functions of `launch.py` and `app/services`, runs in a worker thread of its own through `in_thread` of `app/maestro_off_loop.py`, as upstream's `await asyncio.to_thread(...)` does. The server answers other requests meanwhile, and a job submission or another model call does not wait for a song. The handlers upstream runs in a worker thread as a whole (`_interactive_enhancement_slot`) stay as they are. Write Song and the Director's music track check the choice of the request before they load the model, call `writer` of `app/maestro_song_writer.py` instead of `llm_service.generate` and pass its coded errors on; the route `GET /api/v1/llm/write-song/options` lists the choices of the panel. A model that names no checkpoint URL, chatterbox among the definitions of upstream, gets the files of its family handler in Settings › Enabled Models, as loading the model fetches them, and counts as downloaded when `app/maestro_model_files.py` finds that the download has none of them left to fetch.
+- **`ui`** — `patch/ui/songWriter.ts` and `patch/ui/SongWriterSettings.tsx` are copied into the interface, the Write Song panel shows the settings and sends them, and the API client turns the error code into the sentence of the panel. The interface has no translation files; its texts are English, as upstream's.
+
+The patch finds the model calls in the syntax tree of `launch.py` and `app/services` and the places of the interface by their exact text, so it follows upstream's changes elsewhere. Where a place changed, a module does not parse, or a call still runs on the event loop afterwards, the build stops with the name of the step, the file and the line or the function and place it looked for.
+
+Max tokens is at least the length upstream asks for the song (`max_new_tokens`, 1024, 1536 for MiniMax Music3). An OpenAI-compatible provider receives Max tokens as `max_tokens` and the thinking level as `reasoning_effort`, «Off» as `none`, and the model divides the limit between thinking and song; Local receives the song's length and the rest of Max tokens as a separate thinking budget. A song the writer cannot deliver ends with an HTTP error whose `detail` carries `code`, `message` and `params`; the part of a song the model wrote before Max tokens is not returned:
+
+| Code | Status | Cause | `params` |
+| --- | --- | --- | --- |
+| `song_writer.truncated` | 422 | the model stopped at Max tokens (`finish_reason` `length`) | `max_tokens`, `reasoning_tokens`, `answer_tokens`, `finish_reason`, `model`, `reasoning` |
+| `song_writer.no_sections` | 502 | the answer lacks [STYLE] or [LYRICS] | `missing`, `finish_reason`, `answer_characters`, `model`, `reasoning` |
+| `song_writer.timeout` | 504 | the model did not answer within the read timeout of 600 seconds | `timeout_seconds`, `model`, `reasoning`, `max_tokens` |
+| `song_writer.unreachable` | 502 | Maestro cannot connect to the provider | `url`, `model`, `reasoning`, `max_tokens` |
+| `song_writer.provider_error` | 502 | the provider refused the request with an HTTP error | `status`, `provider_message`, `model`, `reasoning`, `max_tokens` |
+| `song_writer.invalid_max_tokens` | 400 | Max tokens not a whole number, or below the length of the song | `value`, `minimum` |
+| `song_writer.invalid_answer_tokens` | 400 | `max_new_tokens` of the request not a whole number of at least 1 | `value`, `minimum` |
+| `song_writer.invalid_model` | 400 | a model the song writer does not list: with Remote and OpenAI the configured one and those the provider lists in `/v1/models`, with Local and Anthropic the configured one | `value`, `allowed` |
+| `song_writer.models_unreadable` | 502 | another model than the configured one, while Remote or OpenAI lists no model in `/v1/models` or the list cannot be read | `provider`, `url`, `value`, `allowed` |
+| `song_writer.no_model` | 400 | Remote, OpenAI or Anthropic without a configured model, and the request names none | `provider` |
+| `song_writer.invalid_reasoning` | 400 | a thinking level the provider does not offer | `value`, `allowed` |
+| `song_writer.invalid_setting` | 500 | `services.song_writer_max_tokens` is not a whole number of at least 1 | `setting`, `value` |
+
+The Director's music track (`POST /api/v1/director/generate-music` with a `description`) writes its song with the same writer, the same choice and the same codes, and renders nothing when the song fails. The interface shows a code with its sentence and, under «Technical details», the HTTP status, the code and `params`.
 
 ### Upstream build warnings
 
-Vite reports two warnings while it builds the React interface: its main bundle exceeds 500kB, and `ui/src/editor/useEditorStore.ts` is imported both dynamically and statically. Both come from the upstream source, which the image builds unchanged; removing them would mean patching Maestro itself.
+Vite reports two warnings while it builds the React interface: its main bundle exceeds 500kB, and `ui/src/editor/useEditorStore.ts` is imported both dynamically and statically. Both come from parts of the upstream source the image does not change.
 
 ### Runtime compiler
 
@@ -197,3 +235,7 @@ The MIT licence in [LICENSE](LICENSE) covers only the files of this repository: 
 [NVIDIA container toolkit]: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html "NVIDIA container toolkit"
 
 [uv]: https://docs.astral.sh/uv/ "uv, the Python package manager"
+
+[LiteLLM]: https://github.com/mwaeckerlin/litellm "LiteLLM image"
+
+[Ollama]: https://ollama.com "Ollama, local language models"

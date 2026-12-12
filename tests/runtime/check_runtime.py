@@ -298,7 +298,240 @@ def _():
     assert (APP / "postprocessing" / "seedvc" / "__init__.py").is_file()
 
 
+@check("llm_calls_run_in_worker_threads")
+def _():
+    # No async function of launch.py, route handler or helper, makes a
+    # synchronous call that loads or calls the language model, itself or
+    # through functions of launch.py and app/services: each such call runs in a
+    # worker thread of its own, so the server answers other requests and other
+    # model calls meanwhile. Calls inside nested functions and lambdas, and
+    # calls handed to a thread, do not count; upstream runs the handlers of
+    # _interactive_enhancement_slot in a worker thread as a whole.
+    import ast
+
+    threaded = {"to_thread", "run_in_threadpool", "run_in_executor", "submit", "Thread", "create_task", "_maestro_in_thread"}
+    trees = {"launch": ast.parse((APP / "launch.py").read_text(encoding="utf-8"))}
+    for path in sorted((APP / "services").rglob("*.py")):
+        parts = path.relative_to(APP).with_suffix("").parts
+        trees[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = ast.parse(path.read_text(encoding="utf-8"))
+
+    def names(module, tree):
+        # function name -> (module, function), for the module's own and imported functions and module aliases
+        own = {node.name: (module, node.name) for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        aliases = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    if f"{node.module}.{alias.name}" in trees:
+                        aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                    elif node.module in trees:
+                        own.setdefault(alias.asname or alias.name, (node.module, alias.name))
+            elif isinstance(node, ast.Import):
+                aliases.update({alias.asname or alias.name.split(".")[-1]: alias.name for alias in node.names if alias.name in trees})
+        return own, aliases
+
+    scopes = {module: names(module, tree) for module, tree in trees.items()}
+
+    def target(module, call):
+        own, aliases = scopes[module]
+        function = call.func
+        if isinstance(function, ast.Name):
+            return own.get(function.id)
+        if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name) and function.value.id in aliases:
+            return aliases[function.value.id], function.attr
+        return None
+
+    def own_calls(module, function, everywhere=False):
+        # everywhere: also the calls inside nested functions, lambdas and threads
+        found, pending = [], list(function.body)
+        while pending:
+            node = pending.pop()
+            if not everywhere and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Call):
+                found.append(target(module, node))
+                function_name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+                if function_name in threaded and not everywhere:
+                    continue
+            pending.extend(ast.iter_child_nodes(node))
+        return found
+
+    functions = {(module, node.name): node for module, tree in trees.items() for node in tree.body
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    calls = {key: set(own_calls(key[0], node)) for key, node in functions.items()}
+    reaching = {("services.llm_service", name) for name in ("generate", "generate_streaming", "load_model")}
+    while more := {key for key, called in calls.items() if key not in reaching and called & reaching}:
+        reaching |= more
+    asynchronous = {key for key, node in functions.items() if isinstance(node, ast.AsyncFunctionDef)}
+
+    def decorators(node):
+        return {getattr(d.func if isinstance(d, ast.Call) else d, "id", None) for d in node.decorator_list}
+
+    on_loop = sorted({
+        name for (module, name), node in functions.items()
+        if module == "launch" and (module, name) in asynchronous and "_interactive_enhancement_slot" not in decorators(node)
+        and any(call in reaching and call not in asynchronous for call in own_calls("launch", node))
+    })
+    assert not on_loop, f"async functions call the language model on the event loop: {', '.join(on_loop)}"
+    # both song writers, the text generation and the job submission reach the
+    # model, each through a worker thread of its own
+    for name in ("llm_write_song", "director_generate_music", "llm_generate", "_prepare_generation_submission"):
+        function = functions[("launch", name)]
+        assert set(own_calls("launch", function, everywhere=True)) & reaching, f"{name} no longer calls the language model"
+        threads = [node for node in ast.walk(function)
+                   if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_maestro_in_thread"]
+        assert threads, f"{name} calls the language model without a worker thread of its own"
+
+
 sys.path.insert(0, str(APP))
+
+
+@check("song_writer_thinking_arguments")
+def _():
+    # What llm_service.generate and the provider receive for each thinking
+    # level: an OpenAI-compatible provider reasoning_effort, Local its registry
+    # entry's thinking switch, aliases and highest level, with Max tokens 6000
+    # and a song of 1024 tokens.
+    from types import SimpleNamespace
+
+    import maestro_song_writer as writer
+
+    def arguments(provider, reasoning, entry=None):
+        service = SimpleNamespace(_active_registry_entry=lambda: entry or {}, _QWEN_REASONING_EFFORTS=frozenset({"low", "medium", "xhigh"}))
+        return writer._reasoning_arguments(writer.Choice(provider, "chat", reasoning, 6000, 1024, False), service)
+
+    whole = {"max_new_tokens": 6000, "thinking_budget": 0, "enable_thinking": False}
+    split = {"max_new_tokens": 1024, "thinking_budget": 4976}
+    for provider in ("remote", "openai"):
+        assert arguments(provider, "default") == (split, {})
+        assert arguments(provider, "off") == (whole, {"reasoning_effort": "none"})
+        for level in ("low", "medium", "high"):
+            assert arguments(provider, level) == (split, {"reasoning_effort": level})
+    assert arguments("anthropic", "default") == (split, {})
+    # Local: a model that does not think by default, and thinking off
+    assert arguments("local", "default", {"disable_thinking": True}) == (whole, {})
+    assert arguments("local", "default", {"enable_thinking_by_default": False}) == (whole, {})
+    assert arguments("local", "default") == (split, {})
+    assert arguments("local", "off") == (whole, {})
+    # Local: high falls back to the model's xhigh, an alias names the model's own level
+    assert arguments("local", "high") == ({**split, "enable_thinking": True, "reasoning_effort": "xhigh"}, {})
+    assert arguments("local", "low") == ({**split, "enable_thinking": True, "reasoning_effort": "low"}, {})
+    assert arguments("local", "low", {"reasoning_effort_aliases": {"low": "minimal"}, "reasoning_efforts": {"minimal", "high"}}) == (
+        {**split, "enable_thinking": True, "reasoning_effort": "minimal"}, {})
+    assert arguments("local", "high", {"reasoning_efforts": {"low", "high"}}) == (
+        {**split, "enable_thinking": True, "reasoning_effort": "high"}, {})
+    # a level the model does not have: thinking on at the model's own level
+    assert arguments("local", "medium", {"reasoning_efforts": {"low", "high"}}) == (
+        {**split, "enable_thinking": True, "reasoning_effort": None}, {})
+
+
+@check("chatterbox_pre_download_finds_its_files")
+def _():
+    # Settings › Enabled Models pre-downloads chatterbox, whose definition names
+    # no checkpoint URL. The image's _download_model_files and
+    # _check_model_downloaded run with the real chatterbox handler, upstream's
+    # download_models with the functions it calls for chatterbox, and the files
+    # locator, against the file list of the Hugging Face repository recorded in
+    # chatterbox-tree.json. The transfer of a file becomes an empty file where
+    # hf_hub_download writes it.
+    import ast
+    import importlib
+    import types
+    from types import SimpleNamespace
+
+    from shared.utils import files_locator as fl
+
+    listing = {entry["path"] for entry in json.loads(Path("/tests/chatterbox-tree.json").read_text(encoding="utf-8"))
+               if entry["type"] == "file"}
+
+    def functions(path, names, namespace):
+        nodes = [node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+        assert {node.name for node in nodes} == set(names), f"{path} has no {set(names) - {node.name for node in nodes}}"
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+        return namespace
+
+    # the handler alone, without the other handlers models/TTS/__init__.py imports
+    packages = {name: types.ModuleType(name) for name in ("models", "models.TTS") if name not in sys.modules}
+    for name, package in packages.items():
+        package.__path__ = [str(APP.joinpath(*name.split(".")))]
+        sys.modules[name] = package
+    try:
+        handler = importlib.import_module("models.TTS.chatterbox_handler").family_handler
+    finally:
+        for name in packages:
+            sys.modules.pop(name, None)
+    model_def = json.loads((APP / "defaults" / "chatterbox.json").read_text(encoding="utf-8"))["model"]
+    fetched = []
+
+    def hf_download_with_public_fallback(repo_id, filename, local_dir, revision=None, subfolder=None):
+        remote = f"{subfolder}/{filename}" if subfolder else filename
+        assert repo_id == "ResembleAI/chatterbox" and remote in listing, f"{repo_id} has no {remote}"
+        target = Path(local_dir, remote)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+        fetched.append(remote)
+        return str(target)
+
+    def snapshot_download(**arguments):
+        raise AssertionError(f"chatterbox downloads no folder: {arguments}")
+
+    def download_file(url, filename):
+        raise AssertionError(f"chatterbox downloads no single file: {url}")
+
+    definition = lambda model_type, *arguments: model_def if model_type == "chatterbox" else None
+    engine = functions(APP / "wgp.py", (
+        "download_models", "process_files_def", "ensure_audio_condition_assets", "get_model_filename",
+        "get_model_recursive_prop", "get_compatible_local_model_filename", "get_local_model_filename"), {
+        "os": os, "fl": fl, "hf_download_with_public_fallback": hf_download_with_public_fallback,
+        "snapshot_download": snapshot_download, "download_file": download_file, "server_config": {},
+        "models_def": {"chatterbox": model_def}, "model_types": ["chatterbox"], "model_types_handlers": {"chatterbox": handler},
+        "get_model_def": definition, "get_runtime_model_def": definition,
+        "get_base_model_type": lambda model_type: model_type, "get_transformer_dtype": lambda model_type, policy: None,
+    })
+
+    wgp = SimpleNamespace(
+        fl=fl, get_model_def=definition, get_runtime_model_def=definition,
+        get_base_model_type=lambda model_type: model_type, model_types_handlers={"chatterbox": handler},
+        transformer_quantization="int8", transformer_dtype_policy="", text_encoder_quantization="int8",
+        get_transformer_dtype=lambda model_type, policy: None, **{name: engine[name] for name in (
+            "get_model_filename", "get_model_recursive_prop", "get_compatible_local_model_filename", "download_models")},
+    )
+    namespace = {"wgp": wgp, "os": os, "check_download_cancelled": lambda: None}
+    try:
+        namespace["_maestro_model_files"] = importlib.import_module("maestro_model_files")
+    except ImportError:
+        pass  # an image without the patch
+    launch = functions(APP / "launch.py", ("_variant_group_filenames", "_variant_group_downloaded", "_model_weight_groups",
+                                           "_check_model_downloaded", "_download_model_files"), namespace)
+    expected = handler.query_model_files(lambda filename: [], "chatterbox", model_def)["fileList"][0]
+    roots = fl.get_checkpoints_paths()
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            fl.set_checkpoints_paths([root])
+            assert not launch["_check_model_downloaded"]("chatterbox"), "chatterbox counts as downloaded before its files exist"
+            launch["_download_model_files"]("chatterbox")
+            assert sorted(fetched) == sorted(expected), f"fetched {fetched}, the handler names {expected}"
+            assert launch["_check_model_downloaded"]("chatterbox"), "chatterbox is not found after its download"
+            # one file gone: no longer downloaded, and the next download fetches that file alone
+            Path(root, "chatterbox", "s3gen.pt").unlink()
+            assert not launch["_check_model_downloaded"]("chatterbox"), "chatterbox counts as downloaded without s3gen.pt"
+            fetched.clear()
+            launch["_download_model_files"]("chatterbox")
+            assert fetched == ["s3gen.pt"], f"the second download fetched {fetched}"
+            # a linked checkpoint root that holds every file: nothing to fetch, downloaded
+            with tempfile.TemporaryDirectory() as primary:
+                fl.set_checkpoints_paths([primary, root])
+                fetched.clear()
+                assert launch["_check_model_downloaded"]("chatterbox"), "the files of a linked root do not count"
+                launch["_download_model_files"]("chatterbox")
+                assert fetched == [], f"a complete linked root, and the download fetched {fetched}"
+                # an incomplete folder in the primary root hides the linked one, as for process_files_def
+                Path(primary, "chatterbox").mkdir()
+                Path(primary, "chatterbox", "conds.pt").touch()
+                assert not launch["_check_model_downloaded"]("chatterbox"), "an incomplete primary folder counts as downloaded"
+    finally:
+        fl.set_checkpoints_paths(roots)
 
 
 @check("source_is_read_only_for_the_service_user")
