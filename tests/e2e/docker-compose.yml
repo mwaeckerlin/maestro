@@ -115,6 +115,8 @@ services:
       PREFIX: /spark-test/maestro
       HARNESS_URL: http://harness:42003
       FAKE_LLM_URL: http://fake-llm:8000
+      LITELLM_URL: http://litellm:4000
+      LITELLM_KEY: *llm-key
     # -rP prints what passed tests wrote: the thinking measured on the real model
     command: ["pytest", "-v", "-rP", "--tb=short", "-W", "error", "-p", "no:cacheprovider"]
 

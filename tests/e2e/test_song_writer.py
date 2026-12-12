@@ -25,6 +25,9 @@ from playwright.sync_api import Page, expect
 from conftest import HARNESS_URL, PREFIX, PROXY_URL
 
 FAKE_LLM_URL = os.environ.get("FAKE_LLM_URL", "http://fake-llm:8000")
+# LiteLLM of the stack itself, without the relay that keeps Maestro's requests
+LITELLM_URL = os.environ.get("LITELLM_URL", "http://litellm:4000")
+LITELLM_KEY = os.environ.get("LITELLM_KEY", "")
 # the fake model itself, for an answer without sections
 FAKE_MODEL_URL = "http://fake-llm:8000"
 # the relay to LiteLLM whose model list answers after 5 s
@@ -116,6 +119,28 @@ def test_default_song_from_the_real_model():
     assert "reasoning_effort" not in request
     # the song writer loads the model once per song
     assert observed()["loads"] == ["chat"]
+
+
+def test_request_without_a_seed_samples_with_the_seed_of_the_stack():
+    # the interface sends no seed; LiteLLM of the stack gives such a request
+    # SEED (tests/e2e/litellm/config.yaml), so the song of the interface
+    # samples the same way on every run, and a seed of the request still counts
+    def answer(**seed):
+        response = requests.post(
+            LITELLM_URL + "/v1/chat/completions", headers={"Authorization": f"Bearer {LITELLM_KEY}"}, timeout=REAL_MODEL_SECONDS,
+            json={"model": "chat", "messages": [{"role": "user", "content": "Write a short poem about the sea."}],
+                  "temperature": 1.5, "max_tokens": 32, "reasoning_effort": "none", **seed},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["choices"][0]["message"]["content"]
+
+    # Ollama samples the first request of a prompt, before the prompt is in its
+    # cache, differently from the later ones, even with the same seed; a first
+    # request puts the prompt in the cache, so the compared requests start alike
+    answer()
+    without_seed, with_seed, other_seed = answer(), answer(seed=SEED), answer(seed=SEED + 1)
+    assert without_seed == with_seed, (without_seed, with_seed)
+    assert other_seed != with_seed, (other_seed, with_seed)
 
 
 def test_thinking_levels_on_the_real_model():
@@ -542,7 +567,16 @@ def test_write_song_fills_style_and_lyrics_with_the_choice(page: Page):
     writer = open_write_song(page)
     writer.get_by_label("Thinking").select_option(label="Off")
     click_write_song(page)
-    expect(page.get_by_placeholder(STYLE_FIELD)).to_have_value(re.compile(r"\S"), timeout=REAL_MODEL_SECONDS * 1000)
+    style = page.get_by_placeholder(STYLE_FIELD)
+    # the cause Write Song shows beside its button ends the wait and names itself
+    panel = page.get_by_role("button", name="Write Song").locator("xpath=..")
+    page.wait_for_function(
+        "([style, panel]) => style.value.trim() !== '' || panel.querySelector('[role=alert]') !== null",
+        arg=[style.element_handle(), panel.element_handle()],
+        timeout=REAL_MODEL_SECONDS * 1000,
+    )
+    assert panel.get_by_role("alert").count() == 0, panel.get_by_role("alert").all_inner_texts()
+    expect(style).to_have_value(re.compile(r"\S"))
     expect(page.get_by_placeholder(LYRICS_FIELD)).to_have_value(re.compile(r"\S"))
     [request] = sent()
     assert request["reasoning_effort"] == "none"

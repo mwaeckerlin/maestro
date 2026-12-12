@@ -1,13 +1,18 @@
 # The language models of the song writer tests: both names serve qwen3:0.6b of
 # tests/e2e/ollama, so a chosen model reaches LiteLLM under its own name.
+# A request without a seed, such as Write Song of the interface, samples with
+# seed 7 like the API tests; with a random seed qwen3:0.6b at times repeats
+# itself up to Max tokens, and the song takes longer than the test waits.
 model_list:
   - model_name: chat
     litellm_params:
       model: ollama_chat/qwen3:0.6b
       api_base: http://ollama:11434
+      seed: 7
   - model_name: chat-large
     litellm_params:
       model: ollama_chat/qwen3:0.6b
       api_base: http://ollama:11434
+      seed: 7
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

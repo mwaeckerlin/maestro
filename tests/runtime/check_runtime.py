@@ -928,17 +928,26 @@ def _():
             assert unload_done.wait(10), "the unload did not end"
             return llm_service.generate(prompt="a song", max_new_tokens=8)
 
-        llm_service._lock = HeldLock()
+        # tells when a thread waits on the gate, here the song held back by the unload
+        gate_waits, condition_wait = threading.Event(), gate._condition.wait
+
+        def wait_and_tell(*arguments, **options):
+            gate_waits.set()
+            return condition_wait(*arguments, **options)
+
         try:
+            llm_service._lock = HeldLock()
+            gate._condition.wait = wait_and_tell
             unloaded, unload_done = in_background(unload_in_thread)
             assert held.wait(10), f"the unload did not reach llm_service._lock: {unloaded}"
             written, written_done = in_background(lambda: maestro_model_gate.with_model(llm_service, remote, song_call))
-            until(lambda: go.is_set() or gate._condition._waiters, f"the song neither waited nor started: {written}")
+            until(lambda: go.is_set() or gate_waits.is_set(), f"the song neither waited nor started: {written}")
             go.set()
             assert written_done.wait(10) and written.get("value"), f"the song lost its model to the unload: {written}"
             assert unload_done.wait(10) and "error" not in unloaded, unloaded
         finally:
             go.set()
+            del gate._condition.wait
             llm_service._lock = original_lock
     finally:
         release.set()

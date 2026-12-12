@@ -35,7 +35,10 @@ docker compose -f "$COMPOSE" run --rm test-runner "$@" || EXIT=$?
 
 if [[ $EXIT -ne 0 ]]; then
     echo "==> Collecting logs on failure..."
-    docker compose -f "$COMPOSE" logs harness proxy fake-llm litellm ollama 2>&1 | tail -200
+    # Maestro's whole log, with the time of every line, so the answer to a failed
+    # test shows beside the time pytest names; the others only their end
+    docker compose -f "$COMPOSE" logs --timestamps harness 2>&1
+    docker compose -f "$COMPOSE" logs --timestamps proxy fake-llm litellm ollama 2>&1 | tail -200
 fi
 
 exit $EXIT

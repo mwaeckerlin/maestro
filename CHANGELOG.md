@@ -1,3 +1,8 @@
+- 2026-12-12 **1.0.29**
+    - README and F18 state that Settings shows the 409 sentence for Load only; for Unload, upstream's interface shows «Failed to unload LLM», and the sentence is in the API answer
+    - The runtime check of the gate notices a song waiting on the gate through a wrapped wait of its condition instead of private state of Python's `threading.Condition`
+    - The e2e LiteLLM samples a request without a seed with seed 7, so Write Song of the interface no longer draws a random seed with which qwen3:0.6b at times repeats itself up to 12288 tokens; the browser test of Write Song ends at the cause the panel shows, and a failed e2e run prints Maestro's whole log with timestamps
+
 - 2026-12-12 **1.0.28**
     - The check of the song writer's choice runs in a worker thread as well: for a model other than the configured one it reads the provider's list of models, which can take up to 10 seconds, and the server answered nothing during that time
     - The calls of the language model that the image moves off the event loop, and both song writers, the Director's music track included, run in a pool of threads of their own, whose size `MAESTRO_LLM_THREADS` sets, 8 by default; before, they shared Python's default pool with the Director, whose jobs hold a thread for up to two hours, so a song could wait for a free thread; an invalid value stops the start with the variable and the value
