@@ -75,9 +75,10 @@ RUN grep -q 'src="./maestro-base-path.js"' dist/index.html
 RUN rm -rf node_modules
 WORKDIR /opt/maestro/src
 COPY app/maestro_serve.py app/maestro_serve.py
-# the language model calls of the API in worker threads, the song writer, and
-# the pre-download of models without checkpoint URLs
-COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_model_files.py app/
+# the language model calls of the API in worker threads, the song writer, the
+# gate between generations and a change of the model, and the pre-download of
+# models without checkpoint URLs
+COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_model_gate.py app/maestro_model_files.py app/
 RUN python3 /opt/maestro/bin/upstream-patch.py launch
 RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
 

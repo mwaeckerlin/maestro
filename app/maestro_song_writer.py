@@ -20,11 +20,18 @@ llm_service.generate:
   `song_writer_max_tokens` apply.
 - An OpenAI-compatible provider receives the thinking level as
   `reasoning_effort`, "off" as `none`.
-- A song the model stopped at the limit, an answer without [STYLE] or
-  [LYRICS], a model that does not answer within the read timeout, a provider
-  that cannot be reached and a provider that refuses the request end in
-  SongWriterError with a code and the figures of the request. The part of a
-  song the model wrote before the limit is not returned.
+- A song the model stopped at the limit (finish_reason "length", or Anthropic's
+  stop_reason "max_tokens"), an answer without [STYLE] or [LYRICS], a model
+  that does not answer within the read timeout, a provider that cannot be
+  reached and a provider that refuses the request end in SongWriterError with a
+  code and the figures of the request, and so do a choice the writer does not
+  offer, a list of models it cannot read and a provider without a model. The
+  part of a song the model wrote before the limit is not returned.
+- A local model that never thinks (disable_thinking) receives Max tokens for
+  the song at every thinking level.
+- The model is loaded in the same call as the song's request and stays loaded
+  until the song is written; where other requests change it each time between
+  the load and the request, the song ends in song_writer.model_changed.
 """
 import math
 import re
@@ -33,6 +40,8 @@ from typing import NamedTuple
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
+
+import maestro_model_gate
 
 MAX_TOKENS_SETTING = "song_writer_max_tokens"
 # The default of song_writer_max_tokens: thinking plus a complete song. Measured
@@ -46,6 +55,8 @@ OPENAI_COMPATIBLE = ("remote", "openai")
 LOCAL_EFFORT_FALLBACK = {"high": "xhigh"}
 # the longest value of the request or the provider's answer an error repeats
 ECHO = 256
+# where llm_service sends a request to Anthropic
+ANTHROPIC_MESSAGES = "https://api.anthropic.com/v1/messages"
 
 _thread = threading.local()
 _hook_lock = threading.Lock()
@@ -78,7 +89,7 @@ class Choice(NamedTuple):
 def _llm_service():
     from services import llm_service
 
-    # song writers run in worker threads of their own, side by side
+    # song writers run side by side in threads of the pool of maestro_off_loop
     with _hook_lock:
         if not getattr(llm_service, "_maestro_song_writer", False):
             _hook(llm_service)
@@ -95,6 +106,8 @@ def _hook(llm_service):
     for name in ("_finalize_payload", "_build_generation_metrics", "record_payload"):
         if not callable(getattr(llm_service, name, None)):
             raise RuntimeError(f"services.llm_service has no {name}, which the song writer wraps")
+    if not callable(getattr(getattr(llm_service, "requests", None), "post", None)):
+        raise RuntimeError("services.llm_service has no requests.post, which the song writer reads Anthropic's answer from")
     finalize = llm_service._finalize_payload
     build_metrics = llm_service._build_generation_metrics
     record = llm_service.record_payload
@@ -128,7 +141,34 @@ def _hook(llm_service):
     llm_service._finalize_payload = finalize_payload
     llm_service.record_payload = record_payload
     llm_service._build_generation_metrics = build_generation_metrics
+    llm_service.requests = _AnthropicAnswers(llm_service.requests)
     llm_service._maestro_song_writer = True
+
+
+class _AnthropicAnswers:
+    """llm_service's requests module, which keeps the Anthropic answer of a song writer's request.
+
+    llm_service builds no completion figures for Anthropic and returns only the
+    text, so the writer reads stop_reason from the answer kept here. Every other
+    request, and every request outside a song writer's thread, passes unchanged.
+
+    Limitation: this reads the answer of llm_service's request without
+    streaming. llm_service streams only where studio_enhancement.is_cancellable()
+    holds, inside the handlers of upstream's _interactive_enhancement_slot, which
+    the song writers are not; a streamed answer would carry no stop_reason here.
+    """
+
+    def __init__(self, module):
+        self._module = module
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def post(self, url, *args, **kwargs):
+        response = self._module.post(url, *args, **kwargs)
+        if getattr(_thread, "provider_fields", None) is not None and str(url).startswith(ANTHROPIC_MESSAGES):
+            _thread.anthropic_answer = response
+        return response
 
 
 def _echo(value):
@@ -287,8 +327,13 @@ def _reasoning_arguments(choice, llm_service):
     provider, reasoning, max_tokens, answer_tokens = choice.provider, choice.reasoning, choice.max_tokens, choice.answer_tokens
     entry = llm_service._active_registry_entry() if provider == "local" else {}
     whole = {"max_new_tokens": max_tokens, "thinking_budget": 0, "enable_thinking": False}
+    # a local model that never thinks gives the whole limit to the answer at
+    # every level: llm_service drops its thinking budget, which would leave
+    # the song's length alone as the limit
+    if entry.get("disable_thinking"):
+        return whole, {}
     # a local model that does not think by default gives the whole limit to the answer
-    if reasoning == "default" and (entry.get("disable_thinking") or entry.get("enable_thinking_by_default") is False):
+    if reasoning == "default" and entry.get("enable_thinking_by_default") is False:
         return whole, {}
     if reasoning == "off":
         return whole, {"reasoning_effort": "none"} if provider in OPENAI_COMPATIBLE else {}
@@ -356,6 +401,21 @@ def _request_failure(error, choice, llm_service):
     return None
 
 
+def _anthropic_figures(answer, choice):
+    """The completion figures of an Anthropic answer that stopped at its limit, otherwise none."""
+    if answer is None:
+        return {}
+    try:
+        data = answer.json()
+    except Exception:
+        return {}
+    if not isinstance(data, dict) or data.get("stop_reason") != "max_tokens":
+        return {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return {"truncated": True, "finish_reason": "max_tokens", "request_max_tokens": choice.max_tokens,
+            "answer_tokens": usage.get("output_tokens"), "reasoning_tokens": None}
+
+
 def _check(raw, metrics, choice, parse):
     finish_reason = str(metrics.get("finish_reason") or "unknown")
     figures = {"model": choice.model, "reasoning": choice.reasoning}
@@ -386,22 +446,38 @@ def _check(raw, metrics, choice, parse):
         )
 
 
-def writer(choice, parse):
+def writer(choice, parse, load=None):
     """llm_service.generate for one song request, with the choice `validate` checked.
 
     `parse` is upstream's _parse_song_output. Upstream's arguments pass
-    through, its max_new_tokens is the choice's answer_tokens.
+    through, its max_new_tokens is the choice's answer_tokens. `load`, upstream's
+    _ensure_llm_loaded, loads the model in the same call, and the model stays
+    loaded until the song is written (maestro_model_gate.with_model).
     """
     llm_service = _llm_service()
 
     def generate(**arguments):
+        if load is None:
+            return write(**arguments)
+        try:
+            return maestro_model_gate.with_model(llm_service, load, lambda: write(**arguments))
+        except maestro_model_gate.ModelChanged as error:
+            raise SongWriterError(
+                503, "song_writer.model_changed",
+                f"Other requests changed the language model {error.attempts} times before this song could start. "
+                "Write the song again.",
+                attempts=error.attempts, model=choice.model, reasoning=choice.reasoning,
+            ) from error
+
+    def write(**arguments):
         arguments.pop("max_new_tokens", None)
         reasoning_arguments, fields = _reasoning_arguments(choice, llm_service)
         _thread.provider_fields = {**fields, "model": choice.model}
         _thread.metrics = {}
+        _thread.anthropic_answer = None
         try:
             raw = llm_service.generate(**arguments, **reasoning_arguments)
-            metrics = dict(_thread.metrics)
+            metrics = {**dict(_thread.metrics), **_anthropic_figures(_thread.anthropic_answer, choice)}
         except Exception as error:
             failure = _request_failure(error, choice, llm_service)
             if failure is None:
@@ -409,6 +485,7 @@ def writer(choice, parse):
             raise failure from error
         finally:
             _thread.provider_fields = None
+            _thread.anthropic_answer = None
         _check(raw, metrics, choice, parse)
         return raw
 

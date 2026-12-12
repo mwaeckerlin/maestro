@@ -6,18 +6,26 @@ Usage, from the root of the upstream source:
     upstream-patch.py launch   the API in app/launch.py
     upstream-patch.py ui       the Write Song panel in ui/src
 
-launch: every call that loads or calls the language model synchronously in an
-async function of launch.py, the route handlers and the helpers they await,
-runs in a worker thread through in_thread of app/maestro_off_loop.py, so the
-server answers other requests meanwhile; the handlers upstream already runs in
-a worker thread (_interactive_enhancement_slot) stay as they are. Both song
-writers, Write Song and the Director's music track, check the choice of the
-request with maestro_song_writer.validate before they load the model, call
-maestro_song_writer.writer instead of llm_service.generate and pass its
-SongWriterError on; the route /api/v1/llm/write-song/options follows Write
-Song. The pre-download of Settings fetches the family files of a model without
-checkpoint URLs, such as chatterbox, as wgp.load_models does, and its readiness
-check finds them through maestro_model_files.family_files_present.
+launch: every call that loads, calls or unloads the language model
+synchronously in an async function of launch.py, the route handlers and the
+helpers they await, runs in a worker thread through in_thread of
+app/maestro_off_loop.py, so the server answers other requests meanwhile; the
+handlers upstream already runs in a worker thread
+(_interactive_enhancement_slot) stay as they are. Both song writers, Write Song
+and the Director's music track, check the choice of the request with
+maestro_song_writer.validate in a worker thread where upstream loads the
+model, call maestro_song_writer.writer through in_thread instead of
+llm_service.generate, the Director's music track instead of asyncio.to_thread,
+hand it upstream's load of the model, which it runs in the same thread as the
+request, and pass its SongWriterError on; the route
+/api/v1/llm/write-song/options follows Write Song. maestro_model_gate keeps a
+load or unload of the language model from replacing the model while it writes;
+the load and unload of Settings (llm_load, llm_unload), which hold upstream's
+generation lock, answer 409 where they would wait for the gate.
+The pre-download of Settings fetches the family files of a model without
+checkpoint URLs, such as chatterbox, as wgp.load_models does, names the files
+still missing afterwards, and its readiness check finds them through
+maestro_model_files.family_files_present.
 
 ui: the Write Song panel shows the song writer settings of
 ui/src/components/Sidebar/SongWriterSettings.tsx, and writeSong and
@@ -41,6 +49,7 @@ IMPORTS = (
     f"from maestro_off_loop import in_thread as {IN_THREAD}",
     "import maestro_song_writer as _maestro_song_writer",
     "import maestro_model_files as _maestro_model_files",
+    "import maestro_model_gate as _maestro_model_gate",
 )
 # the pre-download of Settings and its readiness check
 MODEL_DOWNLOAD = "_download_model_files"
@@ -49,20 +58,27 @@ FAMILY_DOWNLOAD = (
     "{indent}if not any({files}):\n"
     "{indent}    # as wgp.load_models: a model without checkpoint URLs downloads the files of its family handler\n"
     "{indent}    wgp.download_models(\"\", {model_type}, 0, -1)\n"
+    "{indent}    _maestro_model_files.require_family_files(wgp, {model_type})\n"
 )
 FAMILY_READY = "_maestro_model_files.family_files_present(wgp, {model_type})"
 # calls that run their callable argument outside the event loop
 OFFLOADING_CALLS = {"to_thread", "run_in_threadpool", "run_in_executor", "submit", "Thread", "create_task", IN_THREAD}
-# where a call of the language model starts: loading it and generating with it
+# where a call of the language model starts: loading it, generating with it, and
+# unloading it, which waits for the running generations (maestro_model_gate)
 LLM_ENTRIES = {("services.llm_service", "generate"), ("services.llm_service", "generate_streaming"),
-               ("services.llm_service", "load_model")}
+               ("services.llm_service", "load_model"), ("services.llm_service", "unload_model")}
 SONG_WRITERS = ("llm_write_song", "director_generate_music")
 SERVICES_SETTINGS = 'enhancement_settings(wgp.server_config.get("services", {}))'
 CHOICE = "_maestro_song_choice"
-# upstream's max_new_tokens of the request is the length of the song
-VALIDATE = f"{CHOICE} = _maestro_song_writer.validate(body, {SERVICES_SETTINGS}, answer_tokens={{answer}})\n"
-WRITER = f"_maestro_song_writer.writer({CHOICE}, _parse_song_output)"
+# upstream's max_new_tokens of the request is the length of the song; the check
+# may read the provider's list of models, so it runs in a worker thread
+VALIDATE = (f"{CHOICE} = (await {IN_THREAD}(lambda: _maestro_song_writer.validate(body, {SERVICES_SETTINGS}, "
+            "answer_tokens={answer})))\n")
+# the song writer loads the model in the same worker thread as the song's
+# request, with upstream's own call of the loader, so nothing changes the model
+# in between
 LOADER = "_ensure_llm_loaded"
+WRITER = f"_maestro_song_writer.writer({CHOICE}, _parse_song_output, load=lambda: {{loader}})"
 OPTIONS_ROUTE = '''
 
 @api.get("/api/v1/llm/write-song/options")
@@ -71,6 +87,10 @@ def llm_write_song_options():
     return _maestro_song_writer.options(enhancement_settings(wgp.server_config.get("services", {})))
 '''
 SONG_WRITER_ERROR = "except _maestro_song_writer.SongWriterError:\n{indent}    raise\n"
+# the load and unload of Settings hold upstream's generation lock; where they
+# would wait for the model gate, they answer 409 instead
+SETTINGS_CHANGES = {"llm_load": "load_model", "llm_unload": "unload_model"}
+UNLESS_USED = "_maestro_model_gate.unless_used(llm_service.{name})"
 
 
 def fail(message):
@@ -298,36 +318,68 @@ def patch_launch():
     writers = {name: function_named(tree, name) for name in SONG_WRITERS}
     # the song writers call writer() where upstream calls llm_service.generate
     written = set()
+    # upstream's load of the model in each song writer, which moves into writer()
+    loaders, writer_calls = {}, {}
     for name, function in writers.items():
         references = generate_references(function)
         if not references:
             fail(f"{name} in {LAUNCH} no longer calls llm_service.generate")
         written |= {id(node) for node in references}
+        found = [node for node in ast.walk(function) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                 and call_name(node.value) == LOADER]
+        if len(found) != 1:
+            fail(f"{name} in {LAUNCH} calls {LOADER}() {len(found)} times, expected once")
+        loader = found[0]
+        blocks = [block for node in ast.walk(function) for field in ("body", "orelse", "finalbody", "handlers")
+                  for block in [getattr(node, field, None)] if isinstance(block, list) and loader in block]
+        if any(len(block) == 1 for block in blocks):
+            fail(f"{name} in {LAUNCH} calls {LOADER}() as the only statement of its block (line {loader.lineno})")
+        loaders[name] = loader
+        writer_calls[name] = WRITER.replace(
+            "{loader}", edits.text((loader.value.lineno, loader.value.col_offset),
+                                   (loader.value.end_lineno, loader.value.end_col_offset)))
+    moved_loaders = {id(loader.value) for loader in loaders.values()}
 
     calls = blocking_calls(trees)
     if not calls:
         fail(f"{LAUNCH} has no async function that calls the language model on the event loop")
     for function, call in calls:
         start, end = (call.lineno, call.col_offset), (call.end_lineno, call.end_col_offset)
+        if id(call) in moved_loaders:
+            # removed below; writer() loads the model in its own thread
+            continue
         if id(call.func) in written:
             # llm_service.generate(...) of a song writer: writer(...)(...) in the thread
-            text = WRITER + edits.text((call.func.end_lineno, call.func.end_col_offset), end)
+            text = writer_calls[function.name] + edits.text((call.func.end_lineno, call.func.end_col_offset), end)
             written.discard(id(call.func))
         else:
             text = edits.text(start, end)
         edits.replace(start, end, f"(await {IN_THREAD}(lambda: {text}))")
-    # llm_service.generate handed to a thread, as the Director's music track does
+    # llm_service.generate handed to asyncio.to_thread, as the Director's music
+    # track does: writer(...)(...) in the pool of _maestro_in_thread, apart from
+    # the default pool, where the Director's rendering holds threads for hours
     for function in writers.values():
+        handed = {id(call.args[0]): call for call in ast.walk(function)
+                  if isinstance(call, ast.Call) and call_name(call) == "to_thread" and call.args}
         for node in generate_references(function):
-            if id(node) in written:
-                edits.replace((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), WRITER)
+            if id(node) not in written:
+                continue
+            call = handed.get(id(node))
+            if call is None:
+                fail(f"{function.name} in {LAUNCH} hands llm_service.generate to something other than "
+                     f"asyncio.to_thread (line {node.lineno})")
+            if len(call.args) > 1:
+                # writer() takes the arguments of llm_service.generate by name only
+                fail(f"{function.name} in {LAUNCH} hands llm_service.generate positional arguments "
+                     f"(line {node.lineno}), which the song writer does not take")
+            rest = edits.text((node.end_lineno, node.end_col_offset), (call.end_lineno, call.end_col_offset)).lstrip()
+            if not rest.startswith(","):
+                fail(f"{function.name} in {LAUNCH} passes no arguments to llm_service.generate (line {node.lineno})")
+            edits.replace((call.lineno, call.col_offset), (call.end_lineno, call.end_col_offset),
+                          f"{IN_THREAD}(lambda: {writer_calls[function.name]}({rest[1:].lstrip(' ')})")
 
     for name, function in writers.items():
-        # the choice is checked before upstream loads the model
-        loaders = [node for node in ast.walk(function) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                   and call_name(node.value) == LOADER]
-        if len(loaders) != 1:
-            fail(f"{name} in {LAUNCH} calls {LOADER}() {len(loaders)} times, expected once")
+        loader = loaders[name]
         answers = [keyword.value for node in ast.walk(function) if isinstance(node, ast.Call)
                    and any(id(part) in {id(reference) for reference in generate_references(function)}
                            for part in (node.func, *node.args[:1]))
@@ -335,7 +387,10 @@ def patch_launch():
         if len(answers) != 1:
             fail(f"{name} in {LAUNCH} hands llm_service.generate {len(answers)} max_new_tokens, expected one")
         answer = edits.text((answers[0].lineno, answers[0].col_offset), (answers[0].end_lineno, answers[0].end_col_offset))
-        edits.insert_line(loaders[0].lineno, indentation(edits.lines, loaders[0].lineno) + VALIDATE.replace("{answer}", answer))
+        # the choice is checked where upstream loads the model; the load moves
+        # into writer()
+        edits.insert_line(loader.lineno, indentation(edits.lines, loader.lineno) + VALIDATE.replace("{answer}", answer))
+        edits.replace((loader.lineno, 0), (loader.end_lineno + 1, 0), "")
         # the song writer's own errors reach the browser with their code
         tries = [node for node in ast.walk(function)
                  if isinstance(node, ast.Try) and any(generate_references(statement) for statement in node.body)]
@@ -346,6 +401,14 @@ def patch_launch():
         edits.insert_line(first_handler.lineno, indent + SONG_WRITER_ERROR.format(indent=indent))
 
     edits.insert_line(writers["llm_write_song"].end_lineno + 1, OPTIONS_ROUTE)
+    for route, name in SETTINGS_CHANGES.items():
+        found = [node.func for node in ast.walk(function_named(tree, route)) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == name
+                 and isinstance(node.func.value, ast.Name) and node.func.value.id == "llm_service"]
+        if len(found) != 1:
+            fail(f"{route} in {LAUNCH} calls llm_service.{name} {len(found)} times, expected once")
+        edits.replace((found[0].lineno, found[0].col_offset), (found[0].end_lineno, found[0].end_col_offset),
+                      UNLESS_USED.format(name=name))
     patch_family_downloads(tree, edits)
 
     patched = edits.apply()
@@ -359,6 +422,8 @@ def patch_launch():
     print(f"upstream-patch: {LAUNCH}: song writer in {', '.join(SONG_WRITERS)}, route /api/v1/llm/write-song/options",
           flush=True)
     print(f"upstream-patch: {LAUNCH}: family files of a model without checkpoint URLs in {MODEL_DOWNLOAD}, {MODEL_READY}",
+          flush=True)
+    print(f"upstream-patch: {LAUNCH}: {', '.join(SETTINGS_CHANGES)} answer 409 where they would wait for the model gate",
           flush=True)
 
 

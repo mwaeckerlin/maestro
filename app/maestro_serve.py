@@ -22,6 +22,9 @@ the image and does what Pinokio does:
   start, so every new container of the installation has the same id. Where the
   id Maestro reads changes, the launcher removes the Agent Access binding of
   the earlier id.
+- MAESTRO_LLM_THREADS, the number of language model calls of the API that run
+  at the same time (app/maestro_off_loop.py), is checked at the start; an
+  invalid value stops it with the name of the variable.
 - A reverse proxy that strips a path prefix announces it in the header
   X-Forwarded-Prefix; ForwardedPrefix gives it to the application as ASGI
   root_path, which is what the classic Gradio interface builds its URLs from.
@@ -375,6 +378,16 @@ def release_agent_access_binding(app_dir):
           "Maestro binds it to the current machine id", flush=True)
 
 
+def llm_threads():
+    """MAESTRO_LLM_THREADS, checked at the start, so an invalid value stops it with its name."""
+    import maestro_off_loop
+
+    try:
+        return maestro_off_loop.thread_count()
+    except ValueError as error:
+        raise ConfigurationError(str(error)) from error
+
+
 def main():
     import uvicorn
 
@@ -389,6 +402,8 @@ def main():
     # Maestro imports its modules from the copy, never from the read-only source.
     sys.path[:] = [path for path in sys.path if Path(path or ".").resolve() != SOURCE_DIR / "app"]
     sys.path.insert(0, str(app_dir))
+    # from the copy as well, the module launch.py then uses
+    llm_threads()
     launch = runpy.run_path(str(app_dir / "launch.py"), run_name="maestro_launch")
     launch["install_quiet_access_filter"]()
     print(f"[maestro-serve] Maestro listens on {HOST}:{PORT}", flush=True)

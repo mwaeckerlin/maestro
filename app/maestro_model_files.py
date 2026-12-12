@@ -50,6 +50,34 @@ def _set_present(fl, target, source, files):
     return complete and not partial
 
 
+def _missing_files(fl, target, source, files):
+    # the paths of a set that no checkpoint root holds
+    folder = "/".join(part for part in (target, source) if part)
+    if not files:
+        return [] if _set_present(fl, target, source, files) else [f"{folder}/"]
+    paths = [f"{folder}/{name}" if folder else name for name in files]
+    return [path for path in paths if fl.locate_file(path, error_if_none=False) is None]
+
+
+def require_family_files(wgp, model_type):
+    """After the download of the family files: an exception that names the files still missing.
+
+    A model whose handler names no files is left to the readiness check of the
+    caller.
+    """
+    sets = family_file_sets(wgp, model_type)
+    incomplete = [one_set for one_set in sets if not _set_present(wgp.fl, *one_set)]
+    if not incomplete:
+        return
+    missing = [path for one_set in incomplete for path in _missing_files(wgp.fl, *one_set)]
+    roots = ", ".join(wgp.fl.get_checkpoints_paths())
+    if missing:
+        raise RuntimeError(f"Download finished, but {model_type} still misses {', '.join(missing)} in the checkpoint "
+                           f"folders {roots}. Check disk space and the terminal output of the download.")
+    raise RuntimeError(f"Download finished, but no checkpoint folder of {roots} holds every file of {model_type} "
+                       "together. Check disk space and the terminal output of the download.")
+
+
 def family_files_present(wgp, model_type):
     """True when the family handler names files and the download of every one of them has nothing left to fetch."""
     try:

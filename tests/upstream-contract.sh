@@ -91,6 +91,10 @@ def load_model():
     pass
 
 
+def unload_model():
+    pass
+
+
 def generate(prompt, max_new_tokens=256):
     return prompt
 PYTHON
@@ -149,6 +153,30 @@ async def director_generate_music(request: Request):
     return {"raw": raw}
 
 
+@api.post("/api/v1/llm/load")
+async def llm_load(request: Request):
+    from services import llm_service
+
+    def _load():
+        llm_service.load_model()
+        return {"status": "ok"}
+    return await asyncio.to_thread(_load)
+
+
+@api.post("/api/v1/llm/unload")
+def llm_unload():
+    from services import llm_service
+    llm_service.unload_model()
+    return {"status": "ok"}
+
+
+@api.post("/api/v1/jobs")
+async def submit_job(request: Request):
+    from services import llm_service
+    llm_service.unload_model()
+    return {}
+
+
 def _check_model_downloaded(model_type: str) -> bool:
     groups = _model_weight_groups(model_type)
     if not groups:
@@ -168,12 +196,16 @@ def _download_model_files(model_type: str):
 PYTHON
 cp -r "${SAMPLE}/app" "${SOURCE}/app-original"
 # every synchronous model call in an async function, a helper as much as a
-# route, runs in a worker thread of its own; the call already handed to a
-# thread and the route without a model stay as they are; both song writers
-# check the choice before they load the model, call maestro_song_writer and
-# pass its errors on, and Write Song gets its settings route; a model without
-# checkpoint URLs downloads the files of its family handler, which then decide
-# whether it is downloaded
+# route, an unload included, runs in a worker thread through
+# _maestro_in_thread; the route without a model stays as it is; both song
+# writers check the choice in a worker thread where upstream loads the model,
+# call maestro_song_writer through _maestro_in_thread, the Director's music
+# track instead of asyncio.to_thread, hand it upstream's load of the model,
+# which no longer runs on its own, and pass its errors on, and Write Song gets
+# its settings route; the load and unload of Settings answer 409 instead of
+# waiting for the model gate; a model without checkpoint URLs downloads the files of its family
+# handler, which then decide whether it is downloaded, and a download that
+# leaves files missing names them
 result=$(cd "${SAMPLE}" && python3 -I "${PATCHER}" launch 2>&1 && python3 -I - app/launch.py << 'PYTHON' 2>&1
 import sys
 
@@ -182,25 +214,29 @@ for line in open(sys.argv[1], encoding="utf-8"):
         print(line.strip())
 PYTHON
 )
-expected='upstream-patch: app/launch.py: model calls in worker threads: _plan, llm_write_song, director_generate_music
+expected='upstream-patch: app/launch.py: model calls in worker threads: _plan, llm_write_song, director_generate_music, submit_job
 upstream-patch: app/launch.py: song writer in llm_write_song, director_generate_music, route /api/v1/llm/write-song/options
 upstream-patch: app/launch.py: family files of a model without checkpoint URLs in _download_model_files, _check_model_downloaded
+upstream-patch: app/launch.py: llm_load, llm_unload answer 409 where they would wait for the model gate
 from maestro_off_loop import in_thread as _maestro_in_thread
 import maestro_song_writer as _maestro_song_writer
 import maestro_model_files as _maestro_model_files
+import maestro_model_gate as _maestro_model_gate
 return (await _maestro_in_thread(lambda: llm_service.generate(prompt=body["prompt"])))
-_maestro_song_choice = _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))
-(await _maestro_in_thread(lambda: _ensure_llm_loaded()))
-raw = (await _maestro_in_thread(lambda: _maestro_song_writer.writer(_maestro_song_choice, _parse_song_output)(prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))))
+_maestro_song_choice = (await _maestro_in_thread(lambda: _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))))
+raw = (await _maestro_in_thread(lambda: _maestro_song_writer.writer(_maestro_song_choice, _parse_song_output, load=lambda: _ensure_llm_loaded())(prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))))
 except _maestro_song_writer.SongWriterError:
 return _maestro_song_writer.options(enhancement_settings(wgp.server_config.get("services", {})))
-_maestro_song_choice = _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))
-(await _maestro_in_thread(lambda: _ensure_llm_loaded()))
-raw = await asyncio.to_thread(_maestro_song_writer.writer(_maestro_song_choice, _parse_song_output), prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024))
+_maestro_song_choice = (await _maestro_in_thread(lambda: _maestro_song_writer.validate(body, enhancement_settings(wgp.server_config.get("services", {})), answer_tokens=body.get("max_new_tokens", 1024))))
+raw = await _maestro_in_thread(lambda: _maestro_song_writer.writer(_maestro_song_choice, _parse_song_output, load=lambda: _ensure_llm_loaded())(prompt=body["description"], max_new_tokens=body.get("max_new_tokens", 1024)))
 except _maestro_song_writer.SongWriterError:
+_maestro_model_gate.unless_used(llm_service.load_model)()
+_maestro_model_gate.unless_used(llm_service.unload_model)()
+(await _maestro_in_thread(lambda: llm_service.unload_model()))
 return _maestro_model_files.family_files_present(wgp, model_type)
 if not any(model_file_list):
-wgp.download_models("", model_type, 0, -1)'
+wgp.download_models("", model_type, 0, -1)
+_maestro_model_files.require_family_files(wgp, model_type)'
 if [[ "${result}" == "${expected}" ]]; then
     _pass "launch_model_calls_in_worker_threads_and_song_writer"
 else

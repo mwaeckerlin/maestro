@@ -83,14 +83,22 @@ WGP = types.SimpleNamespace(
     get_default_settings=lambda model_type: {},
 )
 # what the song writers did, for the tests to read: the model loads, the
-# Director's rendered tracks, and the read timeout of the provider requests
-observed = {"loads": [], "tracks": [], "read_timeout": None}
+# Director's rendered tracks, and the read timeout of the provider requests;
+# unload_after_load unloads the model once, right after the next load
+observed = {"loads": [], "tracks": [], "read_timeout": None, "unload_after_load": False}
 
 
 def counted_load(load):
     def load_model(*args, **kwargs):
         observed["loads"].append(kwargs.get("model_id"))
-        return load(*args, **kwargs)
+        loaded = load(*args, **kwargs)
+        if observed["unload_after_load"]:
+            # in the loading thread, right after the load: the song finds the
+            # model unloaded at its request, as where a job of the GPU unloaded
+            # it between the song's load and its request
+            observed["unload_after_load"] = False
+            llm_service.unload_model()
+        return loaded
     return load_model
 
 
@@ -155,15 +163,27 @@ async def set_services(request: Request):
 
 @api.get("/api/v1/e2e/observed")
 def get_observed():
-    # with the figures llm_service kept of its last request
-    return {**observed, "metrics": getattr(llm_service, "_last_generation_metrics", None)}
+    # with the figures llm_service kept of its last request, and whether a model is loaded
+    return {**observed, "metrics": getattr(llm_service, "_last_generation_metrics", None),
+            "loaded": llm_service.is_loaded()}
 
 
 @api.put("/api/v1/e2e/observed")
 async def reset_observed(request: Request):
-    # forgets the loads and tracks; {"read_timeout": seconds or null}
-    observed.update(loads=[], tracks=[], read_timeout=(await request.json()).get("read_timeout"))
+    # forgets the loads and tracks; {"read_timeout": seconds or null, "unload_after_load": true or false}
+    settings = await request.json()
+    observed.update(loads=[], tracks=[], read_timeout=settings.get("read_timeout"),
+                    unload_after_load=bool(settings.get("unload_after_load")))
     return observed
+
+
+@api.post("/api/v1/e2e/gpu-job-unload")
+def gpu_job_unload():
+    # what upstream's _run_generation does before a job uses the GPU, in a
+    # thread of the server as there
+    if llm_service.is_loaded():
+        llm_service.unload_model()
+    return {"loaded": llm_service.is_loaded()}
 
 
 @api.get("/api/v1/models")

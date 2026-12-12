@@ -1,12 +1,58 @@
 # Bugs
 
+## B13: Text generation and prompt enhancement load and generate in two calls
+
+Known limitation, found in coder's second review of 1.0.28, there since upstream's code. `/api/v1/llm/generate` and the prompt enhancement call `_ensure_llm_loaded` and `llm_service.generate` one after the other, so another request can unload or replace the model in between, and the generation then fails with «LLM not loaded» or reaches another model. Only the song writers run the load and the request in one call (B11).
+
+## B12: Load and Unload in Settings hang while a song is written
+
+Fixed in 1.0.28, found in coder's second review of 1.0.28 and in the review after it. `/api/v1/llm/load` and `/api/v1/llm/unload` take upstream's generation lock and then call the model; where the call changed the model while a song ran, or met another load or unload that ran or waited for a song, it waited in the gate, up to the song's read timeout of 600 seconds, while the enhancement handlers answered 409 and a job of the GPU waited, and behind a proxy the request ended with a gateway error while the call went on. The patch hands both calls to `maestro_model_gate.unless_used`, which never waits on the gate and answers 409 at once instead.
+
+Regression: `tests/runtime/check_runtime.py`, `model_gate_on_the_real_llm_service`; `tests/upstream-contract.sh`, `launch_model_calls_in_worker_threads_and_song_writer`.
+
+## B11: A song can lose its model between the load and the request
+
+Fixed in 1.0.28, found in the review of the gate of B7. Write Song and the Director's music track loaded the model with `_ensure_llm_loaded` in one call of a worker thread and sent the request in a second call. In between, another request could unload or replace the model: upstream unloads before every job of the GPU, and with a remote provider that unload empties the model id, so the song failed with «LLM not loaded»; with a local model, a load of another model replaced it. The song writer now receives upstream's load and runs it with the request in one call: after the load it enters the gate as a reader, checks that the loaded model is the one the load asked for, loads again where it changed, and after three attempts answers 503 `song_writer.model_changed`. An unload without a local server unloads nothing while generations use the model. Where it finds the model unused, it becomes the gate's writer in the same step (`change_unless_used`), so a song cannot pass its check between that finding and the unload; found in coder's second review of 1.0.28, where the unload checked the other users as a reader and then unloaded. The gate stops on an `llm_service` without a name it reads, so a rename upstream cannot turn the check of the loaded model into a pass.
+
+Regression: `tests/runtime/check_runtime.py`, `model_gate_on_the_real_llm_service` (with an unload held between its finding and `llm_service._lock`), `model_gate_reads_the_names_of_llm_service`, `song_writer_answers_503_where_the_model_keeps_changing` and `llm_calls_run_in_worker_threads`; `tests/upstream-contract.sh`, `launch_model_calls_in_worker_threads_and_song_writer`; `tests/e2e/test_song_writer.py`, `test_unload_for_a_job_of_the_gpu_leaves_a_remote_song_its_model` and `test_song_loads_again_where_the_model_was_unloaded_before_its_request`.
+
+## B10: A local model that never thinks gets 1024 tokens for its song
+
+Fixed in 1.0.28, found in the review of 1.0.27. For a local model whose registry entry sets `disable_thinking`, the song writer split Max tokens at Low, Medium and High into the song's 1024 tokens and a thinking budget, and `llm_service` drops the thinking budget of such a model, so the request asked for 1024 tokens instead of Max tokens. The song writer now gives such a model the whole of Max tokens at every level.
+
+Regression: `tests/runtime/check_runtime.py`, `song_writer_thinking_arguments`.
+
+## B9: A song Anthropic cut off at Max tokens passes as complete
+
+Fixed in 1.0.28, found in the review of 1.0.27. Anthropic answers a song cut off at `max_tokens` with HTTP 200 and `stop_reason` `max_tokens`, and `llm_service` returns the cut text without the figures it builds for the other providers, so the song writer had no `finish_reason` and returned the cut song. The song writer now keeps Anthropic's answer for the requests of its own thread and answers `stop_reason` `max_tokens` with 422 `song_writer.truncated`.
+
+Regression: `tests/runtime/check_runtime.py`, `anthropic_song_stopped_at_the_limit_is_truncated`.
+
+## B8: A call of the language model can wait for the Director's rendering
+
+Fixed in 1.0.28, found in the review of 1.0.27. `asyncio.to_thread` takes its threads from asyncio's default pool, which `in_thread` shared with upstream's own threaded calls; the Director's rendering of a music track holds a thread of that pool for 1800 to 7200 seconds, so once these calls held every thread, a song or a job submission waited for a free one. The Director's music track handed its song to `asyncio.to_thread` as well. `in_thread` now runs the calls of the language model it gets in a pool of its own, whose size `MAESTRO_LLM_THREADS` sets, 8 by default, and the patch hands the Director's song to `in_thread`.
+
+Regression: `tests/runtime/check_runtime.py`, `llm_calls_do_not_wait_for_the_default_thread_pool`, `llm_threads_from_the_environment` and `llm_calls_run_in_worker_threads`; `tests/upstream-contract.sh`, `launch_model_calls_in_worker_threads_and_song_writer`.
+
+## B7: A load of another local model stops the model under a running song
+
+Fixed in 1.0.28, found in the review of 1.0.27. Since 1.0.27 the calls of the language model run side by side. The prompt enhancement loads its own model with `_ensure_llm_loaded(model_id=enhance_model)`; `load_model` of `llm_service` stops the running llama-server before it starts another model, and `generate` holds no lock, so the load could stop the server while a song was written. `app/maestro_model_gate.py` now makes such a load, and an unload of the running local model outside the idle timer, wait until the running generations are done. Because an unload may now wait for a song, `bin/upstream-patch.py launch` moves the unloads in async functions of `launch.py` off the event loop as well, and an unload without a local server, as upstream makes before every job of the GPU, returns at once and leaves the model to the running generations (B11).
+
+Regression: `tests/runtime/check_runtime.py`, `model_gate_keeps_a_change_from_a_running_generation`, `model_gate_on_the_real_llm_service` and `llm_calls_run_in_worker_threads`; `tests/upstream-contract.sh`, `launch_model_calls_in_worker_threads_and_song_writer`.
+
+## B6: The server answers nothing while the song writer reads the provider's list of models
+
+Fixed in 1.0.28, found in the review of 1.0.27. For a model other than the configured one, the check of a song's choice (`maestro_song_writer.validate`) reads `/v1/models` of the provider with a timeout of 10 seconds, and both song writers called it on the event loop of the server. The check now runs in a worker thread through `in_thread`.
+
+Regression: `tests/e2e/test_song_writer.py`, `test_server_answers_while_the_choice_reads_a_slow_model_list`; `tests/runtime/check_runtime.py`, `llm_calls_run_in_worker_threads`.
+
 ## B5: The download of chatterbox ends with «the checkpoint could not be located»
 
 Fixed in 1.0.27. Measured on the cluster on 2026-12-12 with `POST /api/v1/models/chatterbox/download` and `GET /api/v1/models/downloads/status`: the status of chatterbox ended with «Download finished but the checkpoint could not be located — check disk space and earlier terminal output.», with 1.2 TB free and 1 % of the inodes used, while 19 other model types downloaded.
 
 The definition `defaults/chatterbox.json` names no checkpoint URL (`"URLs": []`); its six files (`ve.safetensors`, `t3_mtl23ls_v2.safetensors`, `s3gen.pt`, `grapheme_mtl_merged_expanded_v1.json`, `conds.pt`, `Cangjie5_TC.json`) come from `models/TTS/chatterbox_handler.py`, which names them in the root of the Hugging Face repository `ResembleAI/chatterbox`, where the recorded file list of the repository has all six. Upstream's `_download_model_files` of `launch.py` skips every empty file name, so it never called `wgp.download_models` and fetched nothing; `wgp.load_models` asks the family handler for these files with `download_models("", ...)` when the file list is empty. `_check_model_downloaded` then answered False for a model without weight groups, so chatterbox also never showed «Downloaded».
 
-`bin/upstream-patch.py launch` adds that call of `wgp.load_models` to `_download_model_files` when no file name is left, and `_check_model_downloaded` answers a model without weight groups with `family_files_present` of `app/maestro_model_files.py`: True when the family handler names files and `process_files_def` would fetch none of them, so every file lies in one checkpoint root and the download target holds no incomplete folder of them. The build stops where either place changed.
+`bin/upstream-patch.py launch` adds that call of `wgp.load_models` to `_download_model_files` when no file name is left, and `_check_model_downloaded` answers a model without weight groups with `family_files_present` of `app/maestro_model_files.py`: True when the family handler names files and `process_files_def` would fetch none of them, so every file lies in one checkpoint root and the download target holds no incomplete folder of them. The build stops where either place changed. Since 1.0.28 a download after which files are still missing ends with a message that names them and the checkpoint folders, through `require_family_files` of `app/maestro_model_files.py`.
 
 Regression: `tests/runtime/check_runtime.py`, `chatterbox_pre_download_finds_its_files`; `tests/upstream-contract.sh`, `launch_model_calls_in_worker_threads_and_song_writer`, `readiness_check_anchor_missing_stops_the_patch` and `download_loop_anchor_missing_stops_the_patch`.
 
@@ -14,7 +60,7 @@ Regression: `tests/runtime/check_runtime.py`, `chatterbox_pre_download_finds_its
 
 Fixed in 1.0.27. Upstream's async handler `llm_write_song` called the synchronous `llm_service.generate` on the event loop of the server, so the server answered no other request while the model wrote a song. Sixteen more async handlers of `launch.py` load or call the language model the same way, among them the prompt planning of the Director, describing an image and `/api/v1/generate` with prompt enhancement.
 
-`bin/upstream-patch.py launch` finds these calls in the syntax tree of `launch.py` and of `app/services` and runs each synchronous call of the model in an async function in a worker thread of its own, through `in_thread` of `app/maestro_off_loop.py`, as upstream's `await asyncio.to_thread(...)` does. The server's loop stays free, and a job submission or a second model call does not wait for a song. The build stops where a call still runs on the event loop after the patch, or where a module does not parse.
+`bin/upstream-patch.py launch` finds these calls in the syntax tree of `launch.py` and of `app/services` and runs each synchronous call of the model in an async function in a worker thread, through `in_thread` of `app/maestro_off_loop.py`, as upstream's `await asyncio.to_thread(...)` does. The server's loop stays free, and a job submission or a second model call does not wait for a song. The build stops where a call still runs on the event loop after the patch, or where a module does not parse. In 1.0.27 these threads came from asyncio's default pool; B8 describes why 1.0.28 gives them a pool of their own.
 
 Regression: `tests/e2e/test_song_writer.py`, `test_server_and_other_model_calls_answer_while_the_model_writes`; `tests/runtime/check_runtime.py`, `llm_calls_run_in_worker_threads`.
 

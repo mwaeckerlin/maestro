@@ -303,8 +303,8 @@ def _():
     # No async function of launch.py, route handler or helper, makes a
     # synchronous call that loads or calls the language model, itself or
     # through functions of launch.py and app/services: each such call runs in a
-    # worker thread of its own, so the server answers other requests and other
-    # model calls meanwhile. Calls inside nested functions and lambdas, and
+    # thread of the pool of maestro_off_loop, so the server answers other
+    # requests and other model calls meanwhile. Calls inside nested functions and lambdas, and
     # calls handed to a thread, do not count; upstream runs the handlers of
     # _interactive_enhancement_slot in a worker thread as a whole.
     import ast
@@ -359,7 +359,8 @@ def _():
     functions = {(module, node.name): node for module, tree in trees.items() for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     calls = {key: set(own_calls(key[0], node)) for key, node in functions.items()}
-    reaching = {("services.llm_service", name) for name in ("generate", "generate_streaming", "load_model")}
+    # an unload waits for the running generations (app/maestro_model_gate.py)
+    reaching = {("services.llm_service", name) for name in ("generate", "generate_streaming", "load_model", "unload_model")}
     while more := {key for key, called in calls.items() if key not in reaching and called & reaching}:
         reaching |= more
     asynchronous = {key for key, node in functions.items() if isinstance(node, ast.AsyncFunctionDef)}
@@ -374,13 +375,40 @@ def _():
     })
     assert not on_loop, f"async functions call the language model on the event loop: {', '.join(on_loop)}"
     # both song writers, the text generation and the job submission reach the
-    # model, each through a worker thread of its own
+    # model, each through _maestro_in_thread
     for name in ("llm_write_song", "director_generate_music", "llm_generate", "_prepare_generation_submission"):
         function = functions[("launch", name)]
         assert set(own_calls("launch", function, everywhere=True)) & reaching, f"{name} no longer calls the language model"
         threads = [node for node in ast.walk(function)
                    if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_maestro_in_thread"]
-        assert threads, f"{name} calls the language model without a worker thread of its own"
+        assert threads, f"{name} calls the language model without _maestro_in_thread"
+    # the check of the choice may read the provider's list of models, so it runs
+    # in a worker thread as well, and both song writers write in the pool of
+    # _maestro_in_thread, the Director's music track too, where upstream hands
+    # the model to asyncio.to_thread
+    for name in ("llm_write_song", "director_generate_music"):
+        function = functions[("launch", name)]
+        for attribute, what in (("validate", "checks the choice"), ("writer", "writes the song")):
+            in_lambda = {id(node) for call in ast.walk(function)
+                         if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_maestro_in_thread"
+                         for argument in call.args if isinstance(argument, ast.Lambda)
+                         for node in ast.walk(argument.body) if isinstance(node, ast.Attribute) and node.attr == attribute}
+            every = [node for node in ast.walk(function) if isinstance(node, ast.Attribute) and node.attr == attribute]
+            assert every, f"{name} no longer {what} with maestro_song_writer.{attribute}"
+            outside = [node.lineno for node in every if id(node) not in in_lambda]
+            assert not outside, f"{name} {what} outside a lambda of _maestro_in_thread, line {outside}"
+        # the model is loaded in the song's own call of the pool, through
+        # writer's load, so nothing changes it between the load and the request
+        writers = [node for node in ast.walk(function) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Attribute) and node.func.attr == "writer"]
+        loads = {id(call) for node in writers for keyword in node.keywords
+                 if keyword.arg == "load" and isinstance(keyword.value, ast.Lambda)
+                 for call in ast.walk(keyword.value.body) if isinstance(call, ast.Call)
+                 and getattr(call.func, "id", None) == "_ensure_llm_loaded"}
+        assert loads, f"{name} hands writer no load of the model"
+        apart = [node.lineno for node in ast.walk(function) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", None) == "_ensure_llm_loaded" and id(node) not in loads]
+        assert not apart, f"{name} loads the model apart from its song, line {apart}"
 
 
 sys.path.insert(0, str(APP))
@@ -408,8 +436,12 @@ def _():
         for level in ("low", "medium", "high"):
             assert arguments(provider, level) == (split, {"reasoning_effort": level})
     assert arguments("anthropic", "default") == (split, {})
-    # Local: a model that does not think by default, and thinking off
-    assert arguments("local", "default", {"disable_thinking": True}) == (whole, {})
+    # Local: a model that never thinks keeps Max tokens for the song at every
+    # level (regression: llm_service dropped the thinking budget and asked for
+    # the song's 1024 tokens alone); a model that does not think by default,
+    # and thinking off
+    for level in ("default", "off", "low", "medium", "high"):
+        assert arguments("local", level, {"disable_thinking": True}) == (whole, {}), level
     assert arguments("local", "default", {"enable_thinking_by_default": False}) == (whole, {})
     assert arguments("local", "default") == (split, {})
     assert arguments("local", "off") == (whole, {})
@@ -423,6 +455,627 @@ def _():
     # a level the model does not have: thinking on at the model's own level
     assert arguments("local", "medium", {"reasoning_efforts": {"low", "high"}}) == (
         {**split, "enable_thinking": True, "reasoning_effort": None}, {})
+
+
+@check("anthropic_song_stopped_at_the_limit_is_truncated")
+def _():
+    # Anthropic answers a song cut at max_tokens with stop_reason max_tokens and
+    # HTTP 200; llm_service returns the cut text without figures. The real
+    # llm_service with the provider Anthropic sends its request to a stand-in
+    # of requests.post that answers as Anthropic does.
+    import requests
+
+    import maestro_song_writer as writer
+    from services import llm_service
+
+    sent = []
+
+    class Answer:
+        status_code, encoding = 200, "utf-8"
+
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    def answers(stop_reason):
+        def post(url, json=None, **options):
+            sent.append((url, json))
+            return Answer({"content": [{"type": "text", "text": "[STYLE]\nDeath metal\n[LYRICS]\n[Verse]\nThe old"}],
+                           "stop_reason": stop_reason, "usage": {"input_tokens": 90, "output_tokens": 2000}})
+        return post
+
+    def parse(raw, instrumental):
+        style, _, lyrics = raw.partition("[LYRICS]")
+        return style.replace("[STYLE]", "").strip(), lyrics.strip()
+
+    post = requests.post
+    llm_service.load_model("claude-sonnet-4-6", provider="anthropic", api_key="synthetic-key")
+    try:
+        requests.post = answers("max_tokens")
+        choice = writer.Choice("anthropic", "claude-sonnet-4-6", "default", 2000, 1024, False)
+        try:
+            writer.writer(choice, parse)(prompt="a fast death metal song", max_new_tokens=1024)
+        except writer.SongWriterError as error:
+            failure = error
+        else:
+            raise AssertionError("a song Anthropic stopped at max_tokens passed as complete")
+        assert failure.code == "song_writer.truncated", failure.detail
+        assert failure.params == {"max_tokens": 2000, "reasoning_tokens": None, "answer_tokens": 2000,
+                                  "finish_reason": "max_tokens", "model": "claude-sonnet-4-6", "reasoning": "default"}, failure.params
+        assert sent[-1][0] == "https://api.anthropic.com/v1/messages" and sent[-1][1]["max_tokens"] == 2000, sent[-1]
+        # a complete answer passes
+        requests.post = answers("end_turn")
+        assert "[LYRICS]" in writer.writer(choice, parse)(prompt="a fast death metal song", max_new_tokens=1024)
+    finally:
+        requests.post = post
+        llm_service.unload_model()
+        # the provider and key of this check do not reach a later check
+        llm_service._provider, llm_service._remote_url, llm_service._api_key = "local", "", ""
+
+
+@check("model_gate_keeps_a_change_from_a_running_generation")
+def _():
+    # A load of another local model stops the running llama-server. The gate
+    # of app/maestro_model_gate.py, installed on a stand-in of llm_service with
+    # its names, lets that load, a local load where no server runs, and an
+    # unload wait for a running generation; lets a load of the running model, a
+    # remote load and an unload without a local server, and an idle unload pass
+    # at once; and holds a generation and a second load back while a change
+    # runs. «Passes» waits for the action's end; «waits» proves for 0.5 s that
+    # the action did not end while the generation ran.
+    import contextlib
+    import threading
+    from types import SimpleNamespace
+
+    import maestro_model_gate
+
+    events, started, release = [], threading.Event(), threading.Event()
+    load_hold, load_entered, load_release = threading.Event(), threading.Event(), threading.Event()
+
+    def generate(**arguments):
+        events.append("generate start")
+        started.set()
+        assert release.wait(20), "the generation was not released"
+        events.append("generate end")
+        return "song"
+
+    def load_model(model_id="", device="cpu", force_reload=False, provider="local", remote_url="", api_key="",
+                   *, mtp_acceleration=False):
+        # llm_service sets the new model before the server answers
+        service._model_id = model_id
+        events.append(f"load {provider} {model_id}")
+        if load_hold.is_set() and not load_entered.is_set():
+            load_entered.set()
+            assert load_release.wait(20), "the load was not released"
+        events.append(f"loaded {provider} {model_id}")
+
+    service = SimpleNamespace(
+        generate=generate, generate_streaming=generate, load_model=load_model, unload_model=lambda: events.append("unload"),
+        keep_loaded=contextlib.nullcontext, _lock=threading.RLock(), _process=object(), is_loaded=lambda: True,
+        DEFAULT_HF_REPO="default", MODEL_REGISTRY={}, _model_id="a", _device="cpu",
+        local_model_device=lambda repo, device: device, _runtime_details={}, _mtp_acceleration=False,
+        _provider="local", _remote_url="", _api_key="", _openai_compatible_server_url=lambda provider, url: url,
+    )
+    maestro_model_gate.install(service)
+
+    def during_generation(action, passes, what):
+        events.clear()
+        started.clear()
+        release.clear()
+        song = threading.Thread(target=service.generate)
+        song.start()
+        assert started.wait(10), "the generation did not start"
+        done = threading.Event()
+        change = threading.Thread(target=lambda: (action(), done.set()))
+        change.start()
+        if passes:
+            assert done.wait(10), f"{what} waited for the generation: {events}"
+        else:
+            assert not done.wait(0.5), f"{what} ran while a generation ran: {events}"
+        release.set()
+        song.join(10)
+        change.join(10)
+        assert not song.is_alive() and not change.is_alive(), events
+        return list(events)
+
+    events_seen = during_generation(lambda: service.load_model("b"), False, "a load of another local model")
+    assert events_seen == ["generate start", "generate end", "load local b", "loaded local b"], events_seen
+    during_generation(lambda: service.load_model("b"), True, "a load of the running model")
+    events_seen = during_generation(lambda: service.unload_model(), False, "an unload")
+    assert events_seen == ["generate start", "generate end", "unload"], events_seen
+
+    def idle_unload():
+        # the idle unload holds llm_service._lock
+        with service._lock:
+            service.unload_model()
+    during_generation(idle_unload, True, "the idle unload")
+    service._process, service._provider, service._remote_url = None, "remote", "http://provider"
+    during_generation(lambda: service.load_model("chat", provider="remote", remote_url="http://provider"), True,
+                      "a remote load of the loaded endpoint without a local server")
+    # a song writer's request names its own model, and the endpoint and key are read when it sends
+    during_generation(lambda: service.load_model("other", provider="remote", remote_url="http://provider"), True,
+                      "a remote load of another model of the loaded endpoint")
+    during_generation(lambda: service.load_model("chat", provider="remote", remote_url="http://other"), False,
+                      "a remote load of another endpoint")
+    during_generation(lambda: service.load_model("chat", provider="anthropic"), False, "a load of another provider")
+    # upstream unloads before every job of the GPU; without a local server that unload
+    # leaves the model to the running generation and does not wait
+    during_generation(lambda: service.unload_model(), True, "an unload without a local server")
+    during_generation(lambda: service.load_model("a"), False, "a local load that starts the server")
+
+    # while a change runs, a generation and a second load of the same model wait
+    service._process, service._model_id = object(), "a"
+    events.clear()
+    load_hold.set()
+    change = threading.Thread(target=lambda: service.load_model("c"))
+    change.start()
+    assert load_entered.wait(10), f"the load did not start: {events}"
+    started.clear()
+    release.set()
+    song = threading.Thread(target=service.generate)
+    song.start()
+    second = threading.Thread(target=lambda: service.load_model("c"))
+    second.start()
+    assert not started.wait(0.5), f"a generation started while the model changed: {events}"
+    waiting = list(events)
+    load_release.set()
+    change.join(10)
+    song.join(10)
+    second.join(10)
+    assert not change.is_alive() and not song.is_alive() and not second.is_alive(), events
+    assert waiting == ["load local c"], f"a load of the model being loaded ran beside the change: {waiting}"
+    assert events[:2] == ["load local c", "loaded local c"], events
+    assert sorted(events[2:]) == sorted(["generate start", "generate end", "load local c", "loaded local c"]), events
+    # launch.py imports the gate first; it installs itself on llm_service when
+    # that is imported later, in a fresh interpreter as in the image
+    found = run(sys.executable, "-c", "import maestro_model_gate\nfrom services import llm_service\n"
+                "print('gate=' + type(getattr(llm_service, '_maestro_model_gate', None)).__name__)", cwd=APP)
+    assert "gate=Gate" in found.split(), found
+
+
+@check("model_gate_on_the_real_llm_service")
+def _():
+    # The gate on the image's own services.llm_service, with its keep_loaded,
+    # _lock, idle unload and generate: only the provider (requests.post) and
+    # the llama-server (_process) are stood in. A remote unload during a song
+    # unloads nothing and does not wait; an unload of the local server waits
+    # for the song; a generation that raises leaves the gate; while the idle
+    # timer holds _lock no generation is inside the gate; generate's own call
+    # of generate_streaming passes a waiting change; and with_model loads again
+    # where an unload came between the load and the song.
+    import threading
+    import time
+
+    import requests
+
+    import maestro_model_gate
+    from services import llm_service, studio_enhancement
+
+    gate = maestro_model_gate.install(llm_service)
+    posts, release, failing = [], threading.Event(), threading.Event()
+
+    class Answer:
+        encoding = "utf-8"
+
+        def __init__(self, status_code, data):
+            self.status_code, self.data, self.text = status_code, data, str(data)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.exceptions.HTTPError(f"{self.status_code} from the provider", response=self)
+
+        def json(self):
+            return self.data
+
+    def provider(url, json=None, **options):
+        posts.append(json or {})
+        if (json or {}).get("stream"):
+            raise requests.exceptions.ConnectionError("the stand-in provider does not stream")
+        assert release.wait(20), "the provider was not released"
+        if failing.is_set():
+            return Answer(500, {"error": {"message": "refused"}})
+        return Answer(200, {"choices": [{"message": {"content": "[STYLE]\nmetal\n[LYRICS]\nend"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 9, "completion_tokens": 4}})
+
+    class Server:
+        """The llama-server process as llm_service handles it."""
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def remote():
+        llm_service.load_model(model_id="chat", provider="remote", remote_url="http://provider.invalid", api_key="k")
+
+    def in_background(call):
+        result, done = {}, threading.Event()
+
+        def run():
+            try:
+                result["value"] = call()
+            except Exception as error:  # read by the scenario
+                result["error"] = error
+            done.set()
+        threading.Thread(target=run, daemon=True).start()
+        return result, done
+
+    def until(condition, what, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            assert time.monotonic() < deadline, what
+            time.sleep(0.01)
+
+    def generation():
+        posts.clear()
+        release.clear()
+        song, song_done = in_background(lambda: llm_service.generate(prompt="a song", max_new_tokens=8))
+        until(lambda: posts or song_done.is_set(), f"the generation did not reach the provider: {song}")
+        assert not song_done.is_set(), song
+        return song, song_done
+
+    original_post, cancellable = requests.post, studio_enhancement.is_cancellable
+    requests.post = provider
+    try:
+        # a remote unload during a song unloads nothing and answers at once
+        remote()
+        song, song_done = generation()
+        unloaded, unload_done = in_background(llm_service.unload_model)
+        assert unload_done.wait(5), "a remote unload waited for the song"
+        assert llm_service.is_loaded(), "a remote unload took the model from a running song"
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+        llm_service.unload_model()
+        assert not llm_service.is_loaded(), "a remote unload without a song unloaded nothing"
+
+        # a remote load of another endpoint waits for the song, which reads the endpoint when it sends
+        remote()
+        song, song_done = generation()
+        other, other_done = in_background(lambda: llm_service.load_model(
+            model_id="chat", provider="remote", remote_url="http://other.invalid", api_key="k"))
+        assert not other_done.wait(0.5), "a load of another endpoint ran while a song ran"
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+        assert other_done.wait(10) and "error" not in other, other
+        assert "other.invalid" in llm_service._remote_url, llm_service._remote_url
+
+        # an unload of the local server waits for the song
+        remote()
+        llm_service._process = Server()
+        song, song_done = generation()
+        unloaded, unload_done = in_background(llm_service.unload_model)
+        assert not unload_done.wait(0.5), "an unload of the local server ran while a song ran"
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+        assert unload_done.wait(10) and "error" not in unloaded, unloaded
+        assert llm_service._process is None
+
+        # a generation that raises leaves the gate
+        remote()
+        failing.set()
+        release.set()
+        try:
+            llm_service.generate(prompt="a song", max_new_tokens=8)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the refused request did not raise")
+        failing.clear()
+        assert gate.others_using() == 0, "a generation that raised stayed in the gate"
+        llm_service._process = Server()
+        unloaded, unload_done = in_background(llm_service.unload_model)
+        assert unload_done.wait(5), "an unload waited for a generation that had raised"
+
+        # while the idle timer holds _lock, a generation waits in keep_loaded,
+        # outside the gate, so the idle unload never takes a model from it
+        remote()
+        posts.clear()
+        release.clear()
+        with llm_service._lock:
+            song, song_done = in_background(lambda: llm_service.generate(prompt="a song", max_new_tokens=8))
+            time.sleep(0.5)
+            assert gate.others_using() == 0 and not posts, "a generation entered the gate while the idle timer held _lock"
+        until(lambda: posts, "the generation did not go on after _lock")
+        # the idle unload during the song unloads nothing and does not wait
+        llm_service._auto_unload(llm_service._idle_generation)
+        assert llm_service.is_loaded(), "the idle unload took the model from a running song"
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+        # after the song, the idle unload holds _lock, passes the gate and unloads
+        idle, idle_done = in_background(lambda: llm_service._auto_unload(llm_service._idle_generation))
+        assert idle_done.wait(5) and "error" not in idle, f"the idle unload did not end: {idle}"
+        assert not llm_service.is_loaded(), "the idle unload after the song unloaded nothing"
+
+        # generate's own call of generate_streaming passes a change waiting for it
+        remote()
+        llm_service._process = Server()
+        entered, go = threading.Event(), threading.Event()
+
+        def is_cancellable():
+            entered.set()
+            assert go.wait(20), "the generation was not let on"
+            return True
+        studio_enhancement.is_cancellable = is_cancellable
+        posts.clear()
+        song, song_done = in_background(lambda: llm_service.generate(prompt="a song", max_new_tokens=8))
+        assert entered.wait(10), "the generation did not start"
+        unloaded, unload_done = in_background(llm_service.unload_model)
+        until(lambda: gate._waiting, "the unload does not wait for the generation")
+        go.set()
+        assert song_done.wait(10), "generate_streaming waited for the change its own generate held up"
+        assert any(payload.get("stream") for payload in posts), f"generate_streaming did not reach the provider: {song}"
+        assert unload_done.wait(10) and "error" not in unloaded, unloaded
+        studio_enhancement.is_cancellable = cancellable
+
+        # with_model loads again where an unload came between the load and the song
+        loads = []
+
+        def load_then_unload():
+            remote()
+            loads.append(1)
+            if len(loads) == 1:
+                llm_service.unload_model()
+        release.set()
+        written = maestro_model_gate.with_model(
+            llm_service, load_then_unload, lambda: llm_service.generate(prompt="a song", max_new_tokens=8))
+        assert written and len(loads) == 2, (written, loads)
+
+        def always_unloaded():
+            remote()
+            llm_service.unload_model()
+        try:
+            maestro_model_gate.with_model(llm_service, always_unloaded, lambda: "song")
+        except maestro_model_gate.ModelChanged as error:
+            assert error.attempts == maestro_model_gate.ATTEMPTS, error.attempts
+        else:
+            raise AssertionError("a model unloaded after every load gave a song")
+
+        # the load of Settings answers 409 at once where it would change the model a song uses
+        remote()
+        settings_load = maestro_model_gate.unless_used(llm_service.load_model)
+        song, song_done = generation()
+        refused, refused_done = in_background(lambda: settings_load(
+            model_id="chat", provider="remote", remote_url="http://other.invalid", api_key="k"))
+        assert refused_done.wait(5), "the load of Settings waited for the song"
+        error = refused.get("error")
+        assert getattr(error, "status_code", None) == 409 and error.detail == maestro_model_gate.IN_USE, refused
+        assert "provider.invalid" in llm_service._remote_url, llm_service._remote_url
+        # the loaded endpoint passes beside the song
+        settings_load(model_id="chat", provider="remote", remote_url="http://provider.invalid", api_key="k")
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+        settings_load(model_id="chat", provider="remote", remote_url="http://other.invalid", api_key="k")
+        assert "other.invalid" in llm_service._remote_url, llm_service._remote_url
+
+        # while an unload of the local server waits for a song, the load of
+        # Settings, even of the running model, and the unload of Settings
+        # answer 409 at once instead of waiting with upstream's generation lock
+        remote()
+        llm_service._process = Server()
+        settings_unload = maestro_model_gate.unless_used(llm_service.unload_model)
+        song, song_done = generation()
+        unloaded, unload_done = in_background(llm_service.unload_model)
+        until(lambda: gate._waiting, "the unload of the local server does not wait for the song")
+        # the stand-in server now runs the local default model, as llm_service
+        # records it; the song's request is already with the provider
+        running = llm_service.DEFAULT_HF_REPO
+        llm_service._provider, llm_service._model_id = "local", running
+        llm_service._device = llm_service.local_model_device(running, "cpu")
+        assert not maestro_model_gate.replaces_running_model(llm_service, model_id=running, device="cpu"), \
+            "the local load of the running model counts as a change"
+        for what, settings in (
+                ("the load of the running model", lambda: settings_load(model_id=running, device="cpu")),
+                ("the unload", settings_unload)):
+            refused, refused_done = in_background(settings)
+            assert refused_done.wait(5), f"{what} of Settings waited for the gate"
+            error = refused.get("error")
+            assert getattr(error, "status_code", None) == 409 and error.detail == maestro_model_gate.IN_USE, (what, refused)
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+        assert unload_done.wait(10) and "error" not in unloaded, unloaded
+        assert llm_service._process is None
+        # the unload of Settings during a song with a remote model unloads nothing and answers
+        remote()
+        song, song_done = generation()
+        kept, kept_done = in_background(settings_unload)
+        assert kept_done.wait(5) and "error" not in kept, kept
+        assert llm_service.is_loaded(), "the unload of Settings took the remote model from a song"
+        release.set()
+        assert song_done.wait(10) and song.get("value"), song
+
+        # an unload without a local server that finds no other user takes the
+        # change in the same step: a song that starts after that finding, while
+        # the unload has not yet taken _lock, waits for the unload and is written
+        remote()
+        release.set()
+        original_lock, held, go, unloader = llm_service._lock, threading.Event(), threading.Event(), {}
+
+        class HeldLock:
+            """llm_service._lock, which holds the unloading thread once before it takes the lock."""
+
+            def __enter__(self):
+                if threading.get_ident() == unloader.get("thread") and not held.is_set():
+                    held.set()
+                    assert go.wait(20), "the unload was not let on"
+                return original_lock.__enter__()
+
+            def __exit__(self, *failure):
+                return original_lock.__exit__(*failure)
+
+            def __getattr__(self, name):
+                return getattr(original_lock, name)
+
+        def unload_in_thread():
+            unloader["thread"] = threading.get_ident()
+            llm_service.unload_model()
+
+        def song_call():
+            # where the song got here before the unload ran, the unload now
+            # empties the model the song checked
+            go.set()
+            assert unload_done.wait(10), "the unload did not end"
+            return llm_service.generate(prompt="a song", max_new_tokens=8)
+
+        llm_service._lock = HeldLock()
+        try:
+            unloaded, unload_done = in_background(unload_in_thread)
+            assert held.wait(10), f"the unload did not reach llm_service._lock: {unloaded}"
+            written, written_done = in_background(lambda: maestro_model_gate.with_model(llm_service, remote, song_call))
+            until(lambda: go.is_set() or gate._condition._waiters, f"the song neither waited nor started: {written}")
+            go.set()
+            assert written_done.wait(10) and written.get("value"), f"the song lost its model to the unload: {written}"
+            assert unload_done.wait(10) and "error" not in unloaded, unloaded
+        finally:
+            go.set()
+            llm_service._lock = original_lock
+    finally:
+        release.set()
+        requests.post = original_post
+        studio_enhancement.is_cancellable = cancellable
+        llm_service._process = None
+        llm_service.unload_model()
+        llm_service._provider, llm_service._remote_url, llm_service._api_key = "local", "", ""
+
+
+@check("model_gate_reads_the_names_of_llm_service")
+def _():
+    # The gate decides with names of llm_service and with the arguments of
+    # load_model by name; a rename upstream stops the build here instead of
+    # turning the gate's checks into passes.
+    import ast
+    import inspect
+    from types import SimpleNamespace
+
+    import maestro_model_gate
+    from services import llm_service
+
+    missing = [name for name in maestro_model_gate.READS if not hasattr(llm_service, name)]
+    assert not missing, f"llm_service no longer has {missing}"
+    load = inspect.unwrap(llm_service.load_model)
+    names = set(inspect.signature(load).parameters)
+    for reader in (maestro_model_gate.replaces_running_model, maestro_model_gate.loaded_as):
+        taken = set(inspect.signature(reader).parameters) - {"llm_service", "_"}
+        assert taken == names, f"{reader.__name__} takes {sorted(taken)}, load_model {sorted(names)}"
+    # upstream's _ensure_llm_loaded, which the song writers hand on, names every argument
+    launch = ast.parse((APP / "launch.py").read_text(encoding="utf-8"))
+    loader = [node for node in launch.body if isinstance(node, ast.FunctionDef) and node.name == "_ensure_llm_loaded"]
+    assert len(loader) == 1, f"launch.py has {len(loader)} functions _ensure_llm_loaded"
+    calls = [node for node in ast.walk(loader[0])
+             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "load_model"]
+    assert len(calls) == 1, f"_ensure_llm_loaded calls load_model {len(calls)} times"
+    keywords = {keyword.arg: None for keyword in calls[0].keywords}
+    assert not calls[0].args and None not in keywords, "_ensure_llm_loaded hands load_model unnamed arguments"
+    assert maestro_model_gate._load_arguments(load, (), keywords) == keywords, sorted(keywords)
+    assert set(keywords) <= names, sorted(set(keywords) - names)
+    # a service without a name the gate reads is refused
+    service = SimpleNamespace(**{name: getattr(llm_service, name) for name in maestro_model_gate.READS
+                                 if name != "_api_key"},
+                              generate=len, generate_streaming=len, load_model=len, unload_model=len, keep_loaded=len)
+    try:
+        maestro_model_gate.install(service)
+    except RuntimeError as error:
+        assert "_api_key" in str(error), error
+    else:
+        raise AssertionError("the gate installed itself on a service without _api_key")
+
+
+@check("song_writer_answers_503_where_the_model_keeps_changing")
+def _():
+    # where other requests unload the model after each of the song's loads,
+    # the song ends with its code, figures and sentence
+    import maestro_song_writer as writer
+    from services import llm_service
+
+    def always_unloaded():
+        llm_service.load_model(model_id="chat", provider="remote", remote_url="http://provider.invalid", api_key="k")
+        llm_service.unload_model()
+
+    choice = writer.Choice("remote", "chat", "default", 2000, 1024, False)
+    try:
+        writer.writer(choice, lambda raw, instrumental: (raw, ""), load=always_unloaded)(
+            prompt="a song", max_new_tokens=1024)
+    except writer.SongWriterError as error:
+        failure = error
+    else:
+        raise AssertionError("a song whose model was unloaded after every load was written")
+    finally:
+        llm_service.unload_model()
+        llm_service._provider, llm_service._remote_url, llm_service._api_key = "local", "", ""
+    assert failure.status_code == 503 and failure.code == "song_writer.model_changed", failure.detail
+    assert failure.params == {"attempts": 3, "model": "chat", "reasoning": "default"}, failure.params
+    assert failure.message == ("Other requests changed the language model 3 times before this song could start. "
+                               "Write the song again."), failure.message
+
+
+@check("llm_calls_do_not_wait_for_the_default_thread_pool")
+def _():
+    # Upstream's asyncio.to_thread calls, the Director's rendering among them,
+    # share asyncio's default pool and hold a thread up to two hours. With that
+    # pool full, a call of in_thread still runs at once, in a thread of its own
+    # pool, with the context variables of its caller (regression: a song and
+    # a job submission waited for a free thread of the default pool).
+    import asyncio
+    import contextvars
+    import threading
+
+    import maestro_off_loop
+
+    request = contextvars.ContextVar("request")
+
+    async def scenario():
+        held = threading.Event()
+        rendering = [asyncio.ensure_future(asyncio.to_thread(held.wait, 30)) for _ in range(64)]
+        await asyncio.sleep(0.2)
+        request.set("song")
+        try:
+            return await asyncio.wait_for(
+                maestro_off_loop.in_thread(lambda: (threading.current_thread().name, request.get())), 5)
+        finally:
+            held.set()
+            await asyncio.gather(*rendering)
+
+    name, value = asyncio.run(scenario())
+    assert name.startswith("maestro-llm"), name
+    assert value == "song", value
+
+
+@check("llm_threads_from_the_environment")
+def _():
+    # MAESTRO_LLM_THREADS sizes the pool of the language model calls; the
+    # launcher stops at the start on an invalid value
+    import maestro_off_loop
+    import maestro_serve
+
+    assert maestro_off_loop.thread_count({}) == 8
+    assert maestro_off_loop.thread_count({"MAESTRO_LLM_THREADS": " 3 "}) == 3
+    for value in ("0", "-1", "two", "1.5", "²"):
+        try:
+            maestro_off_loop.thread_count({"MAESTRO_LLM_THREADS": value})
+        except ValueError as error:
+            assert str(error) == f"MAESTRO_LLM_THREADS must be a whole number of at least 1, not {value!r}", error
+        else:
+            raise AssertionError(f"MAESTRO_LLM_THREADS={value} was accepted")
+    os.environ["MAESTRO_LLM_THREADS"] = "two"
+    try:
+        maestro_serve.llm_threads()
+    except maestro_serve.ConfigurationError as error:
+        assert "MAESTRO_LLM_THREADS" in str(error), error
+    else:
+        raise AssertionError("the launcher accepted MAESTRO_LLM_THREADS=two")
+    finally:
+        del os.environ["MAESTRO_LLM_THREADS"]
 
 
 @check("chatterbox_pre_download_finds_its_files")
@@ -463,13 +1116,16 @@ def _():
             sys.modules.pop(name, None)
     model_def = json.loads((APP / "defaults" / "chatterbox.json").read_text(encoding="utf-8"))["model"]
     fetched = []
+    # files whose transfer ends without a file, as a full disk leaves it
+    lost = set()
 
     def hf_download_with_public_fallback(repo_id, filename, local_dir, revision=None, subfolder=None):
         remote = f"{subfolder}/{filename}" if subfolder else filename
         assert repo_id == "ResembleAI/chatterbox" and remote in listing, f"{repo_id} has no {remote}"
         target = Path(local_dir, remote)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.touch()
+        if remote not in lost:
+            target.touch()
         fetched.append(remote)
         return str(target)
 
@@ -530,6 +1186,19 @@ def _():
                 Path(primary, "chatterbox").mkdir()
                 Path(primary, "chatterbox", "conds.pt").touch()
                 assert not launch["_check_model_downloaded"]("chatterbox"), "an incomplete primary folder counts as downloaded"
+        # a file the transfer did not leave: the download names it
+        if "_maestro_model_files" in namespace:
+            with tempfile.TemporaryDirectory() as root:
+                fl.set_checkpoints_paths([root])
+                lost.add("s3gen.pt")
+                try:
+                    launch["_download_model_files"]("chatterbox")
+                except Exception as error:
+                    message = str(error)
+                else:
+                    raise AssertionError("the download of chatterbox succeeded without s3gen.pt")
+                assert message == (f"Download finished, but chatterbox still misses chatterbox/s3gen.pt in the checkpoint "
+                                   f"folders {root}. Check disk space and the terminal output of the download."), message
     finally:
         fl.set_checkpoints_paths(roots)
 

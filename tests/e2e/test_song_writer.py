@@ -4,13 +4,13 @@ The harness runs both song writers of the image's launch.py with the real
 services.llm_service. Its remote provider is LiteLLM with qwen3:0.6b on Ollama,
 reached through the relay of fake-llm, which keeps every request Maestro sends.
 These tests measure the real model: what each thinking level costs, the chosen
-model, the token limit, LiteLLM's refusal and its model list.
+model, the token limit, a song stopped at 16 tokens, a read timeout shorter
+than the song, the server's answers while the model writes, LiteLLM's refusal
+and its model list.
 
-A real model cannot be made to stop at a given token count, to leave out
-[STYLE] and [LYRICS], or to take longer than a read timeout on demand. Only for
-these cases, and for the server's answer while a model writes, a test points
-the provider at the fake model of fake-llm (use_fake_model), which reasons 1500
-tokens by default and answers with a song of 800 tokens after that.
+A small model does not leave out [STYLE] and [LYRICS] on demand. Only for that
+case a test points the provider at the fake model of fake-llm
+(use_fake_model), whose answer has neither section.
 """
 import json
 import os
@@ -25,8 +25,14 @@ from playwright.sync_api import Page, expect
 from conftest import HARNESS_URL, PREFIX, PROXY_URL
 
 FAKE_LLM_URL = os.environ.get("FAKE_LLM_URL", "http://fake-llm:8000")
-# the fake model itself, for the cases a real model cannot produce on demand
+# the fake model itself, for an answer without sections
 FAKE_MODEL_URL = "http://fake-llm:8000"
+# the relay to LiteLLM whose model list answers after 5 s
+SLOW_MODELS_URL = "http://fake-llm:8000/slow-models"
+# the answer length and Max tokens at which the real model stops before the song
+CUT_TOKENS = 16
+# the end of the sentence of a song stopped at its limit
+TRUNCATED_END = "before the song was complete. Raise Max tokens or lower Thinking, then write the song again."
 APP = PROXY_URL + PREFIX + "/"
 WRITE = HARNESS_URL + "/api/v1/llm/write-song"
 OPTIONS = HARNESS_URL + "/api/v1/llm/write-song/options"
@@ -281,71 +287,153 @@ def test_non_finite_number_is_refused_with_its_code(raw, code, value):
     assert observed()["loads"] == []
 
 
-# --- the causes a real model does not produce on demand: the fake model -----------------
+# --- what the real model does at its limits ---------------------------------------------
+
+
+def truncated_message(params):
+    # LiteLLM reports no thinking tokens for Ollama, so the sentence names them only where they were counted
+    spent = f", {params['reasoning_tokens']} of them for thinking," if isinstance(params["reasoning_tokens"], int) else ""
+    return f"The model stopped at its limit of {params['max_tokens']} tokens{spent} {TRUNCATED_END}"
 
 
 def test_song_stopped_at_the_limit_reports_the_limit():
-    use_fake_model()
-    # 1500 tokens of reasoning leave 500 of the 800 the song needs
-    detail = error(write(max_tokens=2000), 422, "song_writer.truncated")
-    assert detail["params"] == {
-        "max_tokens": 2000, "reasoning_tokens": 1500, "answer_tokens": 500,
-        "finish_reason": "length", "model": "chat", "reasoning": "default",
-    }
+    # a song of 16 tokens with Max tokens 16: the model stops while it thinks
+    detail = error(write(max_new_tokens=CUT_TOKENS, max_tokens=CUT_TOKENS), 422, "song_writer.truncated")
+    params = detail["params"]
+    assert {"max_tokens": CUT_TOKENS, "finish_reason": "length", "model": "chat", "reasoning": "default"}.items() <= params.items(), params
+    assert set(params) == {"max_tokens", "reasoning_tokens", "answer_tokens", "finish_reason", "model", "reasoning"}, params
+    assert detail["message"] == truncated_message(params)
+    [request] = sent()
+    assert request["max_tokens"] == CUT_TOKENS
+
+
+def test_model_slower_than_the_read_timeout_reports_the_timeout():
+    # the real model takes several seconds for a song, the read timeout is 1 s
+    # instead of 600 s; without thinking and with the song's own length the
+    # request the model goes on with after the timeout stays short
+    requests.put(OBSERVED, json={"read_timeout": 1}, timeout=10).raise_for_status()
+    detail = error(write(reasoning="off", max_tokens=ANSWER_TOKENS), 504, "song_writer.timeout")
+    assert detail["params"] == {"timeout_seconds": 1, "model": "chat", "reasoning": "off", "max_tokens": ANSWER_TOKENS}
     assert detail["message"] == (
-        "The model stopped at its limit of 2000 tokens, 1500 of them for thinking, before the song was complete. "
-        "Raise Max tokens or lower Thinking, then write the song again."
+        "The language model did not answer within 1 s. Lower Max tokens or Thinking, or choose a faster model, "
+        "then write the song again."
     )
+
+
+def answer_of(thread, result, seconds, what):
+    thread.join(seconds)
+    assert not thread.is_alive(), f"{what} did not answer within {seconds} s"
+    assert "response" in result, f"{what} ended without an answer: {result.get('error')!r}"
+    return result["response"]
+
+
+def in_background(call):
+    """A started thread that runs `call` and keeps its answer, or its exception, in the returned dict."""
+    result = {}
+
+    def run():
+        try:
+            result["response"] = call()
+        except Exception as failure:  # the test reports it with answer_of
+            result["error"] = failure
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, result
+
+
+def test_server_and_other_model_calls_answer_while_the_model_writes():
+    # on the event loop, or in one shared worker, the ping and the second
+    # model call waited for the song of the real model
+    writer, written = in_background(write)
+    deadline = time.monotonic() + 30
+    while not sent():
+        assert time.monotonic() < deadline, "the song request did not reach the model"
+        assert writer.is_alive(), f"the song ended before it reached the model: {written}"
+        time.sleep(0.05)
+    started = time.monotonic()
+    ping = requests.get(HARNESS_URL + "/api/v1/e2e/ping", timeout=30)
+    pinged = time.monotonic() - started
+    generator, generated = in_background(lambda: requests.post(
+        HARNESS_URL + "/api/v1/llm/generate", json={"prompt": "a title", "max_new_tokens": 64}, timeout=REAL_MODEL_SECONDS))
+    # the second model call reaches the model while the song is still written
+    while len(sent()) < 2:
+        assert generator.is_alive() or "response" in generated, f"the second model call failed: {generated.get('error')!r}"
+        assert "response" not in generated, f"the second model call answered without the model: {generated['response'].text}"
+        assert writer.is_alive(), "the song ended before the second model call reached the model"
+        assert time.monotonic() < deadline + 30, "the second model call did not reach the model"
+        time.sleep(0.05)
+    assert ping.status_code == 200
+    assert pinged < 2, f"the server answered after {pinged:.1f}s, while the model wrote"
+    song_response = answer_of(writer, written, REAL_MODEL_SECONDS, "the song")
+    assert song_response.status_code == 200, song_response.text
+    generated_response = answer_of(generator, generated, REAL_MODEL_SECONDS, "the second model call")
+    assert generated_response.status_code == 200, generated_response.text
+
+
+def test_server_answers_while_the_choice_reads_a_slow_model_list():
+    # another model than the configured one makes the song writer read the
+    # provider's model list, which answers after 5 s here; on the event loop
+    # the ping waited those 5 s
+    services(llm_remote_url=SLOW_MODELS_URL)
+    writer, written = in_background(lambda: write(llm_model="chat-large", reasoning="off"))
+    deadline = time.monotonic() + 30
+    while not requests.get(FAKE_LLM_URL + "/fake/listings", timeout=10).json():
+        assert time.monotonic() < deadline, "the song writer did not ask for the model list"
+        assert writer.is_alive(), f"the song ended before it asked for the model list: {written}"
+        time.sleep(0.05)
+    started = time.monotonic()
+    ping = requests.get(HARNESS_URL + "/api/v1/e2e/ping", timeout=30)
+    pinged = time.monotonic() - started
+    assert ping.status_code == 200
+    assert pinged < 2, f"the server answered after {pinged:.1f}s, while the song writer read the model list"
+    song(answer_of(writer, written, REAL_MODEL_SECONDS, "the song"))
+    assert sent()[-1]["model"] == "chat-large"
+
+
+def test_unload_for_a_job_of_the_gpu_leaves_a_remote_song_its_model():
+    # upstream unloads the language model before every job of the GPU; a
+    # remote model holds no memory of the GPU, so the unload answers at once
+    # and the running song keeps its model
+    writer, written = in_background(write)
+    deadline = time.monotonic() + 30
+    while not sent():
+        assert time.monotonic() < deadline, "the song request did not reach the model"
+        assert writer.is_alive(), f"the song ended before it reached the model: {written}"
+        time.sleep(0.05)
+    started = time.monotonic()
+    unload = requests.post(HARNESS_URL + "/api/v1/e2e/gpu-job-unload", timeout=30)
+    took = time.monotonic() - started
+    assert unload.status_code == 200, unload.text
+    assert took < 2, f"the unload answered after {took:.1f}s, while the song was written"
+    assert writer.is_alive(), "the song ended before the unload; the test measured nothing"
+    assert unload.json()["loaded"] is True, "the unload took the model from the running song"
+    song(answer_of(writer, written, REAL_MODEL_SECONDS, "the song"))
+
+
+def test_song_loads_again_where_the_model_was_unloaded_before_its_request():
+    # the harness unloads the model in the song's thread right after its load,
+    # so the song finds it unloaded at its request, as after a job of the GPU
+    # between the load and the request: the song loads it again and is written
+    requests.put(OBSERVED, json={"read_timeout": None, "unload_after_load": True}, timeout=10).raise_for_status()
+    song(write(reasoning="off"))
+    assert observed()["loads"] == ["chat", "chat"], observed()["loads"]
+
+
+# --- the answer a small model does not give on demand: the fake model -------------------
 
 
 def test_answer_without_sections_names_the_missing_sections():
     use_fake_model()
-    detail = error(write(description="NO-SECTIONS " + DESCRIPTION), 502, "song_writer.no_sections")
+    detail = error(write(), 502, "song_writer.no_sections")
     assert detail["params"]["missing"] == ["STYLE", "LYRICS"]
     assert detail["params"]["finish_reason"] == "stop"
     assert detail["message"] == (
         "The model answered without the [STYLE] and [LYRICS] the song needs. Write the song again, or choose another model."
     )
     # an instrumental song needs no lyrics
-    detail = error(write(description="NO-SECTIONS " + DESCRIPTION, instrumental=True), 502, "song_writer.no_sections")
+    detail = error(write(instrumental=True), 502, "song_writer.no_sections")
     assert detail["params"]["missing"] == ["STYLE"]
-
-
-def test_model_slower_than_the_read_timeout_reports_the_timeout():
-    use_fake_model()
-    # the fake model holds a SLOW request 6 s, the read timeout is 2 s instead of 600 s
-    requests.put(OBSERVED, json={"read_timeout": 2}, timeout=10).raise_for_status()
-    detail = error(write(description="SLOW " + DESCRIPTION), 504, "song_writer.timeout")
-    assert detail["params"] == {"timeout_seconds": 2, "model": "chat", "reasoning": "default", "max_tokens": DEFAULT_MAX_TOKENS}
-    assert detail["message"] == (
-        "The language model did not answer within 2 s. Lower Max tokens or Thinking, or choose a faster model, "
-        "then write the song again."
-    )
-
-
-def test_server_and_other_model_calls_answer_while_the_model_writes():
-    # the fake model holds a SLOW request 6 s; on the event loop, or in one
-    # shared worker, the ping and the second model call waited those 6 s
-    use_fake_model()
-    result = {}
-    writer = threading.Thread(target=lambda: result.setdefault("response", write(description="SLOW " + DESCRIPTION)))
-    writer.start()
-    deadline = time.monotonic() + 30
-    while not sent():
-        assert time.monotonic() < deadline, "the song request did not reach the model"
-        time.sleep(0.05)
-    started = time.monotonic()
-    ping = requests.get(HARNESS_URL + "/api/v1/e2e/ping", timeout=30)
-    pinged = time.monotonic() - started
-    started = time.monotonic()
-    generated = requests.post(HARNESS_URL + "/api/v1/llm/generate", json={"prompt": "a title", "max_new_tokens": 8000}, timeout=30)
-    generating = time.monotonic() - started
-    writer.join(60)
-    assert ping.status_code == 200
-    assert generated.status_code == 200, generated.text
-    assert result["response"].status_code == 200, result["response"].text
-    assert pinged < 2, f"the server answered after {pinged:.1f}s, while the model wrote"
-    assert generating < 2, f"the second model call answered after {generating:.1f}s, while the model wrote"
 
 
 # --- the Director's music track -------------------------------------------------------
@@ -364,9 +452,9 @@ def test_director_writes_the_song_with_the_choice_and_renders_it():
 
 
 def test_director_reports_the_coded_error_and_renders_nothing():
-    use_fake_model()
-    detail = error(write(DIRECTOR, max_tokens=2000), 422, "song_writer.truncated")
-    assert detail["params"]["max_tokens"] == 2000
+    detail = error(write(DIRECTOR, max_new_tokens=CUT_TOKENS, max_tokens=CUT_TOKENS), 422, "song_writer.truncated")
+    assert detail["params"]["max_tokens"] == CUT_TOKENS
+    assert detail["params"]["finish_reason"] == "length"
     assert observed()["tracks"] == []
 
 
@@ -484,16 +572,23 @@ def test_retired_stored_choice_gives_way_visibly(page: Page):
 
 
 def test_song_stopped_at_the_limit_shows_the_cause(page: Page):
-    use_fake_model()
     writer = open_write_song(page)
-    writer.get_by_label("Max tokens").fill("2000")
+    # the interface asks for a song of 1024 tokens; the request goes on to the
+    # real model with a song of 16 tokens and Max tokens 16, so it stops early
+    def shortened(route):
+        route.continue_(post_data=json.dumps({**route.request.post_data_json, "max_new_tokens": CUT_TOKENS, "max_tokens": CUT_TOKENS}))
+
+    page.route("**/api/v1/llm/write-song", shortened)
     click_write_song(page)
-    expect_alert(
-        page,
-        "The model stopped at its limit of 2000 tokens, 1500 of them for thinking, before the song was complete. "
-        "Raise Max tokens or lower Thinking, then write the song again.",
-        "HTTP 422\nsong_writer.truncated\nmax_tokens: 2000\nreasoning_tokens: 1500",
+    alert = page.get_by_role("alert").filter(has_text="The model stopped")
+    expect(alert).to_have_text(
+        re.compile(rf"^The model stopped at its limit of {CUT_TOKENS} tokens(, \d+ of them for thinking,)? {re.escape(TRUNCATED_END)}$"),
+        timeout=REAL_MODEL_SECONDS * 1000,
     )
+    details = page.locator("details", has_text="Technical details")
+    details.locator("summary").click()
+    expect(details.locator("pre")).to_contain_text(f"HTTP 422\nsong_writer.truncated\nmax_tokens: {CUT_TOKENS}")
+    expect(page.get_by_placeholder(STYLE_FIELD)).to_have_value("")
 
 
 def test_max_tokens_below_the_song_shows_the_minimum(page: Page):

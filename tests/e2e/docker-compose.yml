@@ -3,8 +3,8 @@
 #                  maestro_serve's ForwardedPrefix, and its own song writer
 #                  (tests/e2e/harness)
 #   fake-llm    -> the remote language model address of the song writer: a
-#                  relay to LiteLLM, and a model for forced truncation, missing
-#                  sections and timeouts (tests/e2e/fake-llm)
+#                  relay to LiteLLM, the same relay with a slow list of models,
+#                  and a model that answers without sections (tests/e2e/fake-llm)
 #   litellm     -> LiteLLM with the models chat and chat-large
 #                  (tests/e2e/litellm)
 #   ollama      -> qwen3:0.6b on the CPU behind LiteLLM (tests/e2e/ollama)
@@ -52,7 +52,9 @@ services:
         condition: service_healthy
 
   # the remote language model address of Write Song, with a synthetic key:
-  # /relay to LiteLLM, /v1 for the forced cases (tests/e2e/fake-llm)
+  # /relay to LiteLLM, /slow-models the same relay with a list of models that
+  # answers after 5 s, /v1 a model that answers without sections
+  # (tests/e2e/fake-llm)
   fake-llm:
     labels: *labels
     image: ${E2E_FAKE_LLM_IMAGE:?run the stack through tests/run-e2e.sh}
