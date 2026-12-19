@@ -20,6 +20,7 @@ Usage, from the root of the upstream source:
     upstream-install.py aarch64-extras   taichi and NPP on aarch64
     upstream-install.py torch            install PyTorch and the accelerators
     upstream-install.py seedvc           clone the voice-conversion component
+    upstream-install.py yue2-score       install the score packages of YuE2
     upstream-install.py optional-kernels scripts/NAME.py  run an optional kernel installer
     upstream-install.py foreign-libraries  remove the prebuilt libraries of another machine
 """
@@ -160,6 +161,22 @@ def install_requirements():
     command = ["uv", "pip", "install", "-r", INSTALLED_REQUIREMENTS, "--index-strategy", "unsafe-best-match"]
     if on_aarch64():
         command += ["--extra-index-url", pytorch_index()]
+    print(f"upstream-install: {' '.join(command)}", flush=True)
+    subprocess.run(command, check=True)
+
+
+YUE2_SCORE_REQUIREMENTS = "app/models/TTS/yue2/requirements-score.txt"
+
+
+def install_yue2_score():
+    """The score packages YuE2 installs into the venv on its first job with an audio prompt, installed here.
+
+    score_dependencies.py of YuE2 installs the packages of requirements-score.txt that it does not find, with
+    --no-deps, into the venv of Maestro; the image runs as a user who cannot write the venv, so that install fails
+    at run time. Installed here, as upstream installs them, YuE2 finds them and installs nothing.
+    """
+    read(YUE2_SCORE_REQUIREMENTS)
+    command = ["uv", "pip", "install", "--no-deps", "-r", YUE2_SCORE_REQUIREMENTS]
     print(f"upstream-install: {' '.join(command)}", flush=True)
     subprocess.run(command, check=True)
 
@@ -372,6 +389,7 @@ def main(argv):
         "onnxruntime-gpu": install_onnxruntime_gpu,
         "torch": install_torch,
         "seedvc": seedvc_clone,
+        "yue2-score": install_yue2_score,
     }
     if len(argv) == 3 and argv[1] == "optional-kernels":
         optional_kernels(argv[2])

@@ -1,0 +1,266 @@
+# Per-user homes stack, without a GPU:
+#   authentik, authentik-worker, authentik-db, authentik-outpost
+#               -> Authentik with the users of the blueprint and a proxy outpost
+#                  (tests/homes/authentik)
+#   traefik     -> forward auth to the outpost in front of Maestro, as on the
+#                  cluster (tests/homes/traefik)
+#   homes-setup -> the homes with their ACL and the queue as the cluster
+#                  prepares them (tests/homes/setup)
+#   homes       -> the image under test with per-user homes, serving upstream's
+#                  routes (tests/homes/harness/harness.py)
+#   browser     -> pytest with Playwright/Chromium (tests/homes/browser)
+# tests/run-homes.sh names the compose project, the images, the owner label,
+# the subnets and the passwords of each run; the passwords are test values of
+# this stack only.
+
+# the machine queue attributes the containers to the run that started them, and
+# tests/run-homes.sh removes only a stack whose containers carry its owner
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  maestro.homes-owner: ${HOMES_OWNER:?run the stack through tests/run-homes.sh}
+
+x-authentik: &authentik
+  labels: *labels
+  image: ${HOMES_AUTHENTIK_IMAGE:?run the stack through tests/run-homes.sh}
+  build:
+    context: authentik
+    args:
+      AUTHENTIK_VERSION: ${HOMES_AUTHENTIK_VERSION:?run the stack through tests/run-homes.sh}
+  pull_policy: build
+  user: "1000:1000"
+  environment:
+    AUTHENTIK_SECRET_KEY: file:///run/secrets/authentik_secret_key
+    AUTHENTIK_POSTGRESQL__HOST: authentik-db
+    AUTHENTIK_POSTGRESQL__USER: authentik
+    AUTHENTIK_POSTGRESQL__NAME: authentik
+    AUTHENTIK_POSTGRESQL__PASSWORD: file:///run/secrets/authentik_db_password
+    AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    # akadmin with a password ends the initial setup
+    AUTHENTIK_BOOTSTRAP_PASSWORD: ${HOMES_AUTHENTIK_ADMIN_PASSWORD:?run the stack through tests/run-homes.sh}
+    # an instance the bootstrap password has set up refuses to start without
+    # its base URL, the address the browser and the outpost reach it at
+    AUTHENTIK_WEB__BASE_URL: http://authentik:9000
+    HOMES_USER_PASSWORD: &user-password ${HOMES_USER_PASSWORD:?run the stack through tests/run-homes.sh}
+  secrets:
+    - authentik_secret_key
+    - authentik_db_password
+  depends_on:
+    authentik-db:
+      condition: service_healthy
+
+# the settings of the per-user homes, the same for the setup and Maestro
+x-homes-environment: &homes-environment
+  MAESTRO_HOMES: /home
+  MAESTRO_HOME_SUBDIR: ai/maestro/e2e
+  MAESTRO_QUEUE_DIR: /queue
+
+services:
+
+  # the image under test: this build gives it the tag of the run, and the product
+  # name as well, so the pipeline publishes the image that was tested; it is
+  # not started (no GPU); with E2E_IMAGE, tests/run-homes.sh tags that image
+  # with the tag of the run instead of building this service
+  app:
+    labels: *labels
+    image: ${HOMES_APP_IMAGE:?run the stack through tests/run-homes.sh}
+    build:
+      context: ../..
+      tags:
+        - mwaeckerlin/maestro
+    profiles: [build]
+
+  authentik-db:
+    labels: *labels
+    image: postgres:latest
+    user: postgres:postgres
+    environment:
+      POSTGRES_USER: authentik
+      POSTGRES_DB: authentik
+      POSTGRES_PASSWORD_FILE: /run/secrets/authentik_db_password
+    secrets:
+      - authentik_db_password
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U authentik -d authentik"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    networks:
+      - idp
+
+  authentik:
+    <<: *authentik
+    command: server
+    networks:
+      - idp
+      - front
+      - outpost
+
+  # the worker applies the blueprint: group, users, proxy provider,
+  # application and outpost
+  authentik-worker:
+    <<: *authentik
+    command: worker
+    networks:
+      - idp
+
+  # the proxy outpost Traefik asks for every request; it signs the browser in
+  # through Authentik's own login flow and answers with the user's header
+  authentik-outpost:
+    labels: *labels
+    image: ghcr.io/goauthentik/proxy:${HOMES_AUTHENTIK_VERSION:?run the stack through tests/run-homes.sh}
+    user: "1000:1000"
+    environment:
+      AUTHENTIK_HOST: http://authentik:9000
+      AUTHENTIK_HOST_BROWSER: http://authentik:9000
+      AUTHENTIK_INSECURE: "false"
+      # Authentik creates the token with the outpost of the blueprint;
+      # tests/run-homes.sh reads it before it starts this service
+      AUTHENTIK_TOKEN: ${HOMES_OUTPOST_TOKEN:-}
+    networks:
+      - outpost
+      - auth
+
+  traefik:
+    labels: *labels
+    image: ${HOMES_TRAEFIK_IMAGE:?run the stack through tests/run-homes.sh}
+    build: traefik
+    pull_policy: build
+    networks:
+      front:
+        aliases: [maestro]
+      auth:
+      proxy:
+    depends_on:
+      - authentik-outpost
+      - homes
+
+  # the homes of alice, bob and mallory, carol without one, the queue and a
+  # model of the deployment, as their owner uid 100 with group 1000; it sets
+  # the ACL for group 500
+  homes-setup:
+    labels: *labels
+    image: ${HOMES_SETUP_IMAGE:?run the stack through tests/run-homes.sh}
+    build: setup
+    pull_policy: build
+    group_add: ["500"]
+    environment: *homes-environment
+    network_mode: none
+    volumes:
+      - homes:/home
+      - queue:/queue
+      - models:/models
+
+  # Maestro with per-user homes, as uid 100 with gid 500; it trusts the user
+  # header from the network it shares with Traefik alone, and the subnet of
+  # the network agent is alice's
+  homes:
+    labels: *labels
+    image: ${HOMES_HARNESS_IMAGE:?run the stack through tests/run-homes.sh}
+    build:
+      context: harness
+      args:
+        MAESTRO_IMAGE: ${HOMES_APP_IMAGE:?run the stack through tests/run-homes.sh}
+    pull_policy: build
+    user: "100:500"
+    environment:
+      <<: *homes-environment
+      MAESTRO_USER_HEADER: X-authentik-username
+      MAESTRO_TRUSTED_PROXIES: ${HOMES_PROXY_SUBNET:?run the stack through tests/run-homes.sh}
+      MAESTRO_NETWORK_USERS: ${HOMES_AGENT_SUBNET:?run the stack through tests/run-homes.sh}=alice
+      # the language model server of the deployment, with its key; Maestro connects to it on demand only
+      MAESTRO_CONFIG: >-
+        {"services": {"llm_provider": "remote", "llm_model_id": "e2e-model",
+        "llm_remote_url": "http://llm.deployment.invalid:4000", "llm_remote_api_key": "remote-key-of-the-deployment"}}
+    volumes:
+      - homes:/home
+      - queue:/queue
+      - models:/models
+    # the health check of the image every 2s while the harness starts
+    healthcheck:
+      start_period: 300s
+      start_interval: 2s
+    networks:
+      proxy:
+      direct:
+        aliases: [homes-direct]
+      agent:
+        aliases: [homes-agent]
+    depends_on:
+      homes-setup:
+        condition: service_completed_successfully
+
+  # pytest with Playwright: through front it signs in at Authentik and reaches
+  # Traefik, through direct it is a peer Maestro does not trust, through agent
+  # it is alice's agent; it reads the homes and the queue as uid 2000, which
+  # neither owns them nor is in group 1000, so it reads through the ACL of
+  # group 500
+  browser:
+    labels: *labels
+    image: ${HOMES_BROWSER_IMAGE:?run the stack through tests/run-homes.sh}
+    build: browser
+    pull_policy: build
+    group_add: ["500"]
+    environment:
+      HOMES_USER_PASSWORD: *user-password
+      MAESTRO_HOME_SUBDIR: ai/maestro/e2e
+      # the homes hide /home/tester, and the tests write their caches nowhere else
+      HOME: /tmp
+    volumes:
+      - homes:/home:ro
+      - queue:/queue:ro
+    networks:
+      - front
+      - direct
+      - agent
+
+secrets:
+  authentik_secret_key:
+    environment: HOMES_AUTHENTIK_SECRET_KEY
+  authentik_db_password:
+    environment: HOMES_AUTHENTIK_DB_PASSWORD
+
+volumes:
+  homes:
+    labels: *labels
+  queue:
+    labels: *labels
+  models:
+    labels: *labels
+
+networks:
+  # Authentik, its worker and its database
+  idp:
+    internal: true
+    labels: *labels
+  # the browser, Traefik and Authentik
+  front:
+    internal: true
+    labels: *labels
+  # the outpost and Authentik, whose API the outpost reads
+  outpost:
+    internal: true
+    labels: *labels
+  # Traefik and the outpost
+  auth:
+    internal: true
+    labels: *labels
+  # Traefik and Maestro, nothing else: Maestro trusts the user header of every
+  # address in it
+  proxy:
+    internal: true
+    labels: *labels
+    ipam:
+      config:
+        - subnet: ${HOMES_PROXY_SUBNET:?run the stack through tests/run-homes.sh}
+  # the browser as alice's agent and Maestro
+  agent:
+    internal: true
+    labels: *labels
+    ipam:
+      config:
+        - subnet: ${HOMES_AGENT_SUBNET:?run the stack through tests/run-homes.sh}
+  # the browser and Maestro, without a proxy
+  direct:
+    internal: true
+    labels: *labels

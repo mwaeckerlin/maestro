@@ -37,5 +37,6 @@ jobs:
       # amd64 workstation (1.0.30, 2026-12-12) the songs job took 4:40 with its
       # stack, 3:50 of them tests, and the enhancement job 2:18, 1:28 of them
       # tests; the tests of the songs ran 1.8 times as long in the pipeline.
-      test-jobs: '["npm run test:contracts", "npm run test:e2e:image:songs", "npm run test:e2e:image:enhancement"]'
+      # The per-user homes run in a job of their own, with Authentik.
+      test-jobs: '["npm run test:contracts", "npm run test:e2e:image:songs", "npm run test:e2e:image:enhancement", "npm run test:homes:image"]'
     secrets: inherit

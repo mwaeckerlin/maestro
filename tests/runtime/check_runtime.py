@@ -9,9 +9,13 @@ environment.
 
 Usage: python check_runtime.py (exit code 0 when every check passes)
 """
+import contextlib
+import contextvars
+import errno
 import importlib
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
 import platform
@@ -20,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -47,6 +52,12 @@ def run(*command, **options):
     if result.returncode != 0:
         raise AssertionError(f"{' '.join(command)} exited {result.returncode}: {result.stderr[-500:]}")
     return result.stdout
+
+
+def python_files_naming(text):
+    """The Python files below the app directory whose source contains text; the image has no grep."""
+    return [str(path) for path in sorted(APP.rglob("*.py"))
+            if path.is_file() and text in path.read_text(encoding="utf-8", errors="replace")]
 
 
 def upstream_torch_versions():
@@ -149,6 +160,29 @@ def _():
     if declared_only:
         print(f"        declared by a package but not shipped: {', '.join(declared_only)}", flush=True)
     assert not failed, "cannot import: " + "; ".join(failed)
+
+
+@check("home_lies_outside_the_mount_of_the_homes")
+def _():
+    # the per-user homes are mounted on /home, which hides what the image keeps there
+    home = Path.home()
+    assert str(home) == "/opt/maestro/home" and not str(home.resolve()).startswith("/home/"), home
+    assert home.stat().st_uid == os.getuid() and os.access(home, os.W_OK), (home.stat(), os.getuid())
+    with tempfile.TemporaryDirectory(dir=home) as directory:
+        (Path(directory) / "cache").write_text("a cache of Maestro")
+
+
+@check("yue2_score_packages_are_installed")
+def _():
+    # YuE2 installs these into the venv, which Maestro cannot write, on its first job with an audio prompt
+    for module in ("mir_eval", "pretty_midi", "mido", "importlib_resources"):
+        importlib.import_module(module)
+    path = APP / "models" / "TTS" / "yue2" / "score_dependencies.py"
+    spec = importlib.util.spec_from_file_location("yue2_score_dependencies", path)
+    score = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(score)
+    # finds every package of requirements-score.txt, so it neither installs nor reaches the cancel
+    score.ensure_score_dependencies(cancelled=lambda: True)
 
 
 @check("onnxruntime_is_the_gpu_build")
@@ -1176,6 +1210,8 @@ def _():
         sys.modules[name] = package
     try:
         handler = importlib.import_module("models.TTS.chatterbox_handler").family_handler
+        # launch.py imports the model type of ACE Music as _ACE_MUSIC_MODEL, which both functions compare with
+        ace_music_model = importlib.import_module("models.TTS.ace_music_flash_handler").MODEL_TYPE
     finally:
         for name in packages:
             sys.modules.pop(name, None)
@@ -1218,7 +1254,7 @@ def _():
         get_transformer_dtype=lambda model_type, policy: None, **{name: engine[name] for name in (
             "get_model_filename", "get_model_recursive_prop", "get_compatible_local_model_filename", "download_models")},
     )
-    namespace = {"wgp": wgp, "os": os, "check_download_cancelled": lambda: None}
+    namespace = {"wgp": wgp, "os": os, "check_download_cancelled": lambda: None, "_ACE_MUSIC_MODEL": ace_music_model}
     try:
         namespace["_maestro_model_files"] = importlib.import_module("maestro_model_files")
     except ImportError:
@@ -1673,6 +1709,2592 @@ def _():
 @check("no_tailscale_client")
 def _():
     assert shutil.which("tailscale") is None
+
+
+def homes_environment(**values):
+    """An environment with the settings of the per-user homes, the others unset."""
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("MAESTRO_")}
+    environment.update(values)
+    return environment
+
+
+@check("homes_settings_from_the_environment")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes = Path(directory) / "homes"
+        homes.mkdir()
+        # without MAESTRO_HOMES, or with an empty one, the homes are off
+        assert maestro_users.settings_from_environment(homes_environment()) is None
+        assert maestro_users.settings_from_environment(homes_environment(MAESTRO_HOMES="  ")) is None
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24",
+        ))
+        assert settings.home_subdir == ("ai", "maestro"), settings
+        assert settings.user_header == "x-authentik-username" and settings.queue_dir == "/queue", settings
+        assert settings.home_path("alice") == str(homes / "alice" / "ai" / "maestro")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_HOME_SUBDIR="ai/maestro/host1", MAESTRO_USER_HEADER="X-Remote-User",
+            MAESTRO_TRUSTED_PROXIES="10.0.1.0/24, 10.0.2.5/32",
+            MAESTRO_NETWORK_USERS="10.0.3.0/28=alice,10.0.3.16/28=bob@example.org", MAESTRO_QUEUE_DIR="/srv/queue",
+        ))
+        assert settings.home_subdir == ("ai", "maestro", "host1") and settings.user_header == "x-remote-user"
+        assert [str(network) for network in settings.trusted_proxies] == ["10.0.1.0/24", "10.0.2.5/32"]
+        assert [(str(network), user) for network, user in settings.network_users] == [
+            ("10.0.3.0/28", "alice"), ("10.0.3.16/28", "bob@example.org")]
+        assert settings.queue_dir == "/srv/queue"
+        base = {"MAESTRO_HOMES": str(homes), "MAESTRO_TRUSTED_PROXIES": "10.0.1.0/24"}
+        refused = {
+            "MAESTRO_HOMES": {"MAESTRO_HOMES": "homes"},
+            "MAESTRO_HOMES ": {"MAESTRO_HOMES": str(homes / "missing")},
+            "MAESTRO_HOME_SUBDIR": {"MAESTRO_HOME_SUBDIR": "../escape"},
+            "MAESTRO_HOME_SUBDIR ": {"MAESTRO_HOME_SUBDIR": "/ai/maestro"},
+            "MAESTRO_HOME_SUBDIR  ": {"MAESTRO_HOME_SUBDIR": "ai//maestro"},
+            "MAESTRO_USER_HEADER": {"MAESTRO_USER_HEADER": "X User"},
+            "MAESTRO_TRUSTED_PROXIES": {"MAESTRO_TRUSTED_PROXIES": "10.0.1.1/24"},
+            "MAESTRO_NETWORK_USERS": {"MAESTRO_NETWORK_USERS": "10.0.3.0/28"},
+            "MAESTRO_NETWORK_USERS ": {"MAESTRO_NETWORK_USERS": "10.0.3.0/28=.."},
+            "MAESTRO_NETWORK_USERS  ": {"MAESTRO_NETWORK_USERS": "=alice"},
+            "overlaps": {"MAESTRO_NETWORK_USERS": "10.0.1.128/28=alice"},
+            "overlaps ": {"MAESTRO_NETWORK_USERS": "10.0.3.0/28=alice,10.0.3.0/29=bob"},
+            "neither": {"MAESTRO_TRUSTED_PROXIES": ""},
+            "MAESTRO_QUEUE_DIR": {"MAESTRO_QUEUE_DIR": "queue"},
+        }
+        for named, values in refused.items():
+            try:
+                maestro_users.settings_from_environment(homes_environment(**{**base, **values}))
+            except maestro_users.SettingsError as error:
+                assert named.strip() in str(error), f"{values}: {error}"
+            else:
+                raise AssertionError(f"{values} was accepted")
+
+
+@check("homes_user_names")
+def _():
+    import maestro_users
+
+    for name in ("alice", "Bob", "alice.smith", "a@example.org", "a+b", "a-b", "a_b", "0"):
+        assert maestro_users.valid_user_name(name), name
+    for name in ("", ".", "..", ".alice", "-alice", "a/b", "a b", "a\\b", "ä", "a\nb", None):
+        assert not maestro_users.valid_user_name(name), repr(name)
+
+
+@check("homes_user_of_a_request")
+def _():
+    import ipaddress
+
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=directory, MAESTRO_TRUSTED_PROXIES="10.0.1.0/24", MAESTRO_NETWORK_USERS="10.0.3.0/28=alice",
+        ))
+    header = [(b"x-authentik-username", b"bob")]
+
+    def user(peer, headers):
+        return maestro_users.request_user(settings, ipaddress.ip_address(peer) if peer else None, headers)
+
+    assert user("10.0.1.7", header) == ("bob", None)
+    assert user("10.0.1.7", [(b"X-Authentik-Username", b"bob")]) == ("bob", None)
+    # a network user is the user of the subnet, whatever header it sends
+    assert user("10.0.3.2", header) == ("alice", None)
+    assert user("10.0.3.2", []) == ("alice", None)
+    for peer, headers in (
+        ("10.0.1.7", []), ("10.0.1.7", header * 2), ("10.0.1.7", [(b"x-authentik-username", b"")]),
+        ("10.0.1.7", [(b"x-authentik-username", b"..")]), ("10.0.1.7", [(b"x-authentik-username", b"a/b")]),
+        ("10.0.2.7", header), ("10.0.3.20", header), (None, header),
+    ):
+        found, reason = user(peer, headers)
+        assert found is None and reason, (peer, headers, found)
+    # an IPv4 peer a dual-stack server reports as IPv6
+    assert maestro_users.peer_address({"client": ("::ffff:10.0.3.2", 1234)}) == ipaddress.ip_address("10.0.3.2")
+    assert maestro_users.peer_address({"client": None}) is None
+    assert maestro_users.peer_address({"client": ("not-an-address", 1)}) is None
+
+
+@check("homes_folder_of_a_user")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes = Path(directory) / "homes"
+        (homes / "alice" / "ai" / "maestro").mkdir(parents=True)
+        (homes / "bob" / "ai").mkdir(parents=True)
+        (homes / "bob" / "ai" / "maestro").write_text("a file")
+        (homes / "mallory" / "ai").mkdir(parents=True)
+        (homes / "mallory" / "ai" / "maestro").symlink_to(homes / "alice" / "ai" / "maestro")
+        (homes / "trudy").symlink_to(homes / "alice")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24",
+        ))
+        assert maestro_users.user_home(settings, "alice") == str(homes / "alice" / "ai" / "maestro")
+        for user in ("bob", "mallory", "trudy", "carol"):
+            assert maestro_users.user_home(settings, user) is None, user
+        assert not (homes / "carol").exists(), "the check created carol's home"
+
+
+def asgi_call(app, scope, body=b""):
+    """Run one ASGI request; returns the messages the app sent."""
+    import asyncio
+
+    sent = []
+    received = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return received.pop(0) if received else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    return sent
+
+
+def scoped_app(record):
+    """A FastAPI application with every reviewed route of maestro_routes, served by the endpoint record, in the
+    order upstream serves them: its routes, GET /api/v1/unreviewed, which no review lists, then the mounts
+    /classic and /, served by an ASGI application that calls record as well."""
+    import maestro_routes
+    from fastapi import FastAPI, Request
+
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    for key in maestro_routes.ROUTES:
+        method, path = key.split(" ", 1)
+        if method != "MOUNT":
+            app.add_api_route(path, record, methods=[method])
+    app.add_api_route("/api/v1/unreviewed", record, methods=["GET"])
+
+    async def mounted(scope, receive, send):
+        response = await record(Request(scope, receive))
+        await response(scope, receive, send)
+
+    app.mount("/classic", mounted)
+    app.mount("/", mounted)
+    return app
+
+
+@check("homes_scope_gives_each_request_its_user_or_403")
+def _():
+    import maestro_users
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+    from services.agent_access.backend import is_restricted_agent
+    from services.agent_access.context import principal_context
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes = Path(os.path.realpath(directory))
+        (homes / "alice" / "ai" / "maestro").mkdir(parents=True)
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24", MAESTRO_NETWORK_USERS="10.0.3.0/28=alice",
+        ))
+        (homes / "trudy" / "ai" / "maestro").mkdir(parents=True)
+        (homes / "trudy" / "ai" / "maestro" / ".maestro").symlink_to(homes / "alice" / "ai" / "maestro")
+        seen = []
+
+        async def record(request: Request):
+            body = await request.body()
+            seen.append((maestro_users.current_user.get(), maestro_users.current_home.get(), principal_context.get(),
+                         maestro_users.current_state.get(), body, maestro_users.current_requested.get()))
+            if request.query_params.get("cache") == "unset":
+                return JSONResponse({"ok": True})
+            # as upstream's editor_media_cache answers
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "public, max-age=86400, immutable"})
+
+        scope_app = maestro_users.UserScope(scoped_app(record), settings, log=lambda *args, **kwargs: None)
+
+        def call(peer, path="/api/v1/outputs", method="GET", headers=(), query=b"", root_path="", body=b""):
+            seen.clear()
+            return asgi_call(scope_app, {"type": "http", "method": method, "path": root_path + path,
+                                         "root_path": root_path, "query_string": query, "headers": list(headers),
+                                         "client": (peer, 1234) if peer else None}, body)
+
+        def request(*arguments, **options):
+            sent = call(*arguments, **options)
+            return sent[0]["status"], (json.loads(sent[1]["body"]) if sent[0]["status"] in (403, 413) else None)
+
+        alice = [(b"x-authentik-username", b"alice")]
+        assert request("10.0.1.7", headers=alice)[0] == 200
+        user, home, principal, state, _body, _requested = seen[0]
+        assert (user, home) == ("alice", str(homes / "alice" / "ai" / "maestro")), seen
+        assert principal.id == "user:alice" and is_restricted_agent(principal), principal
+        # the folder of his uploads and settings, created in his Maestro folder
+        assert state == str(homes / "alice" / "ai" / "maestro" / ".maestro") and os.path.isdir(state), state
+        # the request leaves no user behind
+        assert maestro_users.current_home.get() is None and principal_context.get() is None
+        assert maestro_users.current_state.get() is None
+        assert request("10.0.3.2", headers=[(b"x-authentik-username", b"bob")])[0] == 200 and seen[0][0] == "alice"
+        # behind a proxy that strips a prefix, the route is what follows it
+        assert request("10.0.1.7", headers=alice, root_path="/maestro")[0] == 200
+        for case in (
+            {"peer": "10.0.2.7", "headers": alice},
+            {"peer": None, "headers": alice},
+            {"peer": "10.0.1.7", "headers": [(b"x-authentik-username", b"carol")]},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/classic/"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/classic"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/worlds/abc/save", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/worlds"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/./worlds"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/llm/stream-status"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/character-transfers/j1"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/characters", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/recipes/r1", "method": "DELETE"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/classic/", "root_path": "/maestro"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/comfyui/status"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/music-training/projects"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/music-styles/import", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/system-config", "method": "PUT"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/system-detect/apply", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/notifications/push/subscribe", "method": "DELETE"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/remote-access/tailscale/enable", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/loras/display-name", "method": "PUT"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/civitai/download", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/models/wan", "method": "DELETE"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/system/release-model", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/downloads/cancel", "method": "POST"},
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/agent-access/owner-login", "method": "POST"},
+            # a route of upstream no review lists
+            {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/unreviewed"},
+            # trudy's .maestro is a link into alice's folder
+            {"peer": "10.0.1.7", "headers": [(b"x-authentik-username", b"trudy")]},
+        ):
+            status, body = request(**case)
+            assert status == 403 and body["detail"].startswith("Access refused: "), (case, status, body)
+            assert not seen, f"{case} reached the application"
+        # reading the shared libraries, his own uploads, the models and his acceptance of terms pass, and
+        # so do the Load of the language model, the guide of a checkpoint and the cleanup of duplicate
+        # models, which their routes check themselves
+        for path, method, query in (("/api/v1/characters", "GET", b""), ("/api/v1/recipes", "GET", b""),
+                                    ("/api/v1/music-styles", "GET", b""), ("/api/v1/outputs", "GET", b"workspace=__uploads__"),
+                                    ("/api/v1/models", "GET", b""), ("/api/v1/system-config", "GET", b""),
+                                    ("/api/v1/models/ace_music_v1_flash/terms", "POST", b""),
+                                    ("/api/v1/models/wan/download", "POST", b""), ("/api/v1/llm/load", "POST", b""),
+                                    ("/api/v1/llm/unload", "POST", b""),
+                                    ("/api/v1/checkpoints/wan/generate-guide", "POST", b""),
+                                    ("/api/v1/storage/duplicates/reclaim", "POST", b""),
+                                    ("/api/v1/storage/duplicates/remove-linked", "POST", b"")):
+            assert request("10.0.1.7", headers=alice, path=path, method=method, query=query)[0] == 200, path
+        # an upstream answer that a shared cache would keep for every user is private
+        sent = call("10.0.1.7", headers=alice)
+        assert dict(sent[0]["headers"])[b"cache-control"] == b"private, max-age=86400, immutable", sent[0]
+        sent = call("10.0.1.7", headers=alice, query=b"cache=unset")
+        assert dict(sent[0]["headers"])[b"cache-control"] == b"private", sent[0]
+        # the paths a request names, in its query and in its JSON or form body, which the application
+        # still reads whole
+        own = str(homes / "alice" / "ai" / "maestro" / "clip.mp4")
+        json_type = alice + [(b"content-type", b"application/json")]
+        body = json.dumps({"video_path": own, "items": [{"image": "a/b.png"}], "prompt": "a cat",
+                           "url": "http://example.com/x"}).encode()
+        assert request("10.0.1.7", path="/api/v1/viggle/source-info", method="POST", headers=json_type,
+                       query=b"path=%2Fetc%2Fhostname&n=1", body=body)[0] == 200
+        read, requested = seen[0][4], seen[0][5]
+        assert read == body, read
+        assert {own, "a/b.png", os.path.join(os.getcwd(), "a/b.png"), "/etc/hostname"} <= requested, requested
+        assert not {"a cat", "http://example.com/x", "1"} & requested, requested
+        assert maestro_users.current_requested.get() == frozenset()
+        # the end of the URL path, as /api/v1/file/{filename:path} takes it
+        assert request("10.0.1.7", path=f"/api/v1/file/{own}", headers=alice)[0] == 200
+        assert own in seen[0][5], seen[0][5]
+        # the text fields of a multipart body; the file it uploads is not read for paths
+        boundary = b"maestro-e2e"
+        body = (b"--" + boundary + b"\r\nContent-Disposition: form-data; name=\"workspace\"\r\n\r\nown/folder\r\n"
+                b"--" + boundary + b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n"
+                b"Content-Type: image/png\r\n\r\n/queue/app/inside/the/upload\r\n--" + boundary + b"--\r\n")
+        multipart = alice + [(b"content-type", b"multipart/form-data; boundary=" + boundary)]
+        assert request("10.0.1.7", path="/api/v1/upload", method="POST", headers=multipart, body=body)[0] == 200
+        read, requested = seen[0][4], seen[0][5]
+        assert read == body, read
+        assert {"own/folder", os.path.normpath(os.path.join(os.getcwd(), "own/folder"))} <= requested, requested
+        assert "/queue/app/inside/the/upload" not in requested, requested
+        # a path of another user's folder, of the queue directory or with .., in the URL path, the query, a JSON,
+        # form or multipart body, refuses the request before it runs
+        bob = str(homes / "bob" / "ai" / "maestro" / "clip.mp4")
+        outpaint = {"path": "/api/v1/media-flow/outpaint", "method": "POST"}
+        upload = body.replace(b"/queue/app/inside/the/upload", b"x" * maestro_users.MAX_SCANNED_BODY)
+        for case in ({"path": f"/api/v1/file/{bob}"},
+                     {"path": "/api/v1/viggle/source-info", "method": "POST", "query": b"path=%2Fqueue%2Fapp%2Fwgp_config.json"},
+                     {"path": "/api/v1/viggle/source-info", "method": "POST", "query": b"%2Fqueue%2Fapp%2Fwgp_config.json="},
+                     {**outpaint, "headers": json_type, "body": json.dumps({"files": [bob]}).encode()},
+                     {**outpaint, "headers": json_type,
+                      "body": json.dumps({"files": ["../../../bob/ai/maestro/clip.mp4"]}).encode()},
+                     {**outpaint, "headers": json_type, "body": json.dumps({"files": [".."]}).encode()},
+                     {**outpaint, "headers": json_type, "body": json.dumps({bob: 1}).encode()},
+                     {**outpaint, "headers": json_type, "body": json.dumps({"files": [bob + "\0.png"]}).encode()},
+                     {**outpaint, "headers": json_type, "body": json.dumps({"x": [[[[[[{"files": [bob]}]]]]]]}).encode()},
+                     # the routes read the body with request.json() whatever its Content-Type says
+                     {**outpaint, "headers": alice + [(b"content-type", b"text/plain")],
+                      "body": json.dumps({"files": [bob]}).encode()},
+                     {**outpaint, "body": json.dumps({"files": [bob]}).encode()},
+                     {**outpaint, "headers": json_type, "body": b"\xef\xbb\xbf" + json.dumps({"files": [bob]}).encode()},
+                     {**outpaint, "headers": json_type, "body": json.dumps({"files": [bob]}).encode("utf-16")},
+                     {"path": "/api/v1/viggle/source-info", "method": "POST",
+                      "headers": alice + [(b"content-type", b"application/x-www-form-urlencoded")],
+                      "body": b"video_path=%2Fqueue%2Fmodel.safetensors"},
+                     {"path": "/api/v1/upload", "method": "POST", "headers": multipart,
+                      "body": body.replace(b"own/folder", b"x/../../../../bob")},
+                     # an upload too large to hold in memory still has its text fields read
+                     {"path": "/api/v1/upload", "method": "POST", "headers": multipart,
+                      "body": upload.replace(b"own/folder", bob.encode())}):
+            status, answer = request("10.0.1.7", **{"headers": alice, **case})
+            assert status == 403 and "outside your Maestro folder" in answer["detail"], (case, status, answer)
+            assert not seen, f"{case} reached the application"
+        # a descriptor, device or file of the process names whatever it has open when native code opens it, also
+        # through a link in her folder; a protocol other than http and https opens what FFmpeg reads with it
+        (homes / "alice" / "ai" / "maestro" / "fd-link").symlink_to("/proc/self/fd/3")
+        for value, detail in (("/proc/self/fd/3", "/proc, /dev or /sys"), ("/dev/fd/3", "/proc, /dev or /sys"),
+                              ("/proc/thread-self/fd/3", "/proc, /dev or /sys"),
+                              (f"/proc/{os.getpid()}/fd/3", "/proc, /dev or /sys"),
+                              ("/sys/kernel/notes", "/proc, /dev or /sys"),
+                              (str(homes / "alice" / "ai" / "maestro" / "fd-link"), "/proc, /dev or /sys"),
+                              ("file:" + bob, "protocol file"), ("file://" + bob, "protocol file"),
+                              ("concat:" + own + "|" + bob, "protocol concat"), ("concat:a.mp4|b.mp4", "protocol concat"),
+                              ("subfile,,start,0,end,0,,:" + bob, "protocol subfile"), ("fd:3", "protocol fd"),
+                              ("ftp://example.com/clip.mp4", "protocol ftp")):
+            status, answer = request("10.0.1.7", **{**outpaint, "headers": json_type,
+                                                    "body": json.dumps({"files": [value]}).encode()})
+            assert status == 403 and answer["detail"].startswith("Access refused: ") and detail in answer["detail"], (
+                value, status, answer)
+            assert not seen, f"{value} reached the application"
+        # a text with a colon and a slash, and a web link, pass
+        assert request("10.0.1.7", **{**outpaint, "headers": json_type, "body": json.dumps(
+            {"files": [own], "prompt": "Style: noir/dark", "url": "https://example.com/clip.mp4"}).encode()})[0] == 200
+        # a body that is too large, holds too many strings or nests too deep to read for paths is refused, and so
+        # is a multipart body its parser cannot read; an upload larger than that passes whole
+        for case, detail in (
+                ({"headers": json_type, "body": b"{" + b" " * maestro_users.MAX_SCANNED_BODY + b"}"}, "MiB"),
+                ({"headers": alice + [(b"content-type", b"text/plain")], "body": b"x" * (maestro_users.MAX_SCANNED_BODY + 1)},
+                 "MiB"),
+                ({"headers": json_type,
+                  "body": json.dumps([f"a/{index}" for index in range(maestro_users.MAX_SCANNED_STRINGS + 1)]).encode()},
+                 "paths"),
+                ({"headers": json_type,
+                  "body": b"[" * (maestro_users.MAX_SCANNED_DEPTH + 2) + b"]" * (maestro_users.MAX_SCANNED_DEPTH + 2)},
+                 "levels"),
+                ({"headers": multipart, "body": b"no multipart body"}, "multipart"),
+                # a large JSON body that only its Content-Type calls an upload, which request.json() reads
+                ({"headers": alice + [(b"content-type", b"Multipart/Form-Data ; boundary=x")],
+                  "body": json.dumps({"files": [bob], "pad": " " * maestro_users.MAX_SCANNED_BODY}).encode()}, "")):
+            status, answer = request("10.0.1.7", **{**outpaint, **case})
+            assert status == 413 and detail in answer["detail"] and not seen, (status, answer)
+        assert request("10.0.1.7", path="/api/v1/upload", method="POST", headers=multipart, body=upload)[0] == 200
+        assert seen[0][4] == upload
+        # the HEALTHCHECK of the image, from inside the container, without a user
+        assert request("127.0.0.1", path="/")[0] == 200 and seen[0][:4] == (None, None, None, None)
+        assert request("127.0.0.1", path="/api/v1/outputs")[0] == 403
+        assert request("127.0.0.1", path="/", method="POST")[0] == 403
+        # an application without routes to check serves no user
+        bare = maestro_users.UserScope(lambda scope, receive, send: None, settings, log=lambda *args, **kwargs: None)
+        sent = asgi_call(bare, {"type": "http", "method": "GET", "path": "/api/v1/outputs", "root_path": "",
+                                "query_string": b"", "headers": alice, "client": ("10.0.1.7", 1)})
+        assert sent[0]["status"] == 403 and b"no routes" in sent[1]["body"], sent
+        # a websocket without a user is closed before it is accepted
+        sent = asgi_call(scope_app, {"type": "websocket", "path": "/ws", "headers": [], "client": ("10.0.2.7", 1)})
+        assert sent == [{"type": "websocket.close", "code": 1008}], sent
+        # the lifespan of the server passes through
+        lifespan = []
+
+        async def lifespan_app(scope, receive, send):
+            lifespan.append(scope["type"])
+
+        asgi_call(maestro_users.UserScope(lifespan_app, settings), {"type": "lifespan"})
+        assert lifespan == ["lifespan"]
+
+
+def homes_tree(directory, *users):
+    """homes below directory with the Maestro folder ai/maestro of each user; returns (homes, {user: folder})"""
+    homes = Path(os.path.realpath(directory)) / "homes"
+    folders = {}
+    for user in users:
+        folders[user] = homes / user / "ai" / "maestro"
+        folders[user].mkdir(parents=True)
+    return homes, folders
+
+
+@contextlib.contextmanager
+def as_user(user, home):
+    """the context of a request of user with his Maestro folder home"""
+    import maestro_users
+
+    tokens = maestro_users.enter(user, str(home), maestro_users.user_state(str(home)))
+    try:
+        yield
+    finally:
+        maestro_users.leave(tokens)
+
+
+def without_a_request(function, *arguments):
+    """function, run outside the context of every request, as the deployment reads its own files"""
+    return contextvars.Context().run(function, *arguments)
+
+
+@check("homes_configuration_gives_each_user_his_own_settings")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice, bob = str(folders["alice"]), str(folders["bob"])
+        defaults = {"save_path": "outputs", "image_save_path": "outputs", "video_profile": 4,
+                    "services": {"openai_api_key": "key-of-the-deployment", "active_workspace": "default"}}
+        config = maestro_users.UserConfig(json.loads(json.dumps(defaults)))
+        assert config.get("save_path") == "outputs" and config["image_save_path"] == "outputs"
+        with as_user("alice", alice):
+            for key in ("save_path", "image_save_path", "audio_save_path"):
+                assert config.get(key, "outputs") == alice and config.setdefault(key, "outputs") == alice, key
+            assert config["video_profile"] == 4 and "video_profile" in config and "missing" not in config
+            # a change inside a nested setting stays alice's
+            config["services"]["openai_api_key"] = "key-of-alice"
+            config.setdefault("services", {})["active_workspace"] = "project"
+            config["ace_music_terms"] = "1"
+            assert config.get("services")["openai_api_key"] == "key-of-alice"
+            # an output folder inside her Maestro folder, relative or absolute, and none outside it
+            config["save_path"] = "pictures"
+            assert config["save_path"] == os.path.join(alice, "pictures")
+            for outside in ("/tmp", "../../bob/ai/maestro", bob):
+                try:
+                    config["image_save_path"] = outside
+                except ValueError as error:
+                    assert "outside your Maestro folder" in str(error), error
+                else:
+                    raise AssertionError(f"alice's output folder {outside} was accepted")
+            assert config.save_user() is True
+            stored = Path(alice) / ".maestro" / "settings" / "wgp_config.json"
+            # what alice changed, never a default, with no access for others
+            assert json.loads(stored.read_text()) == {
+                "services": {"openai_api_key": "key-of-alice", "active_workspace": "project"},
+                "ace_music_terms": "1", "save_path": os.path.join(alice, "pictures")}, stored.read_text()
+            assert stored.stat().st_mode & 0o607 == 0o600, oct(stored.stat().st_mode)
+            # the file Maestro writes for everybody keeps the defaults
+            assert json.loads(json.dumps(config)) == defaults
+        with as_user("bob", bob):
+            assert config["services"] == defaults["services"] and "ace_music_terms" not in config
+            assert config["save_path"] == bob
+            assert config.pop("ace_music_terms", "none") == "none"
+            config.save_user()
+            assert json.loads((Path(bob) / ".maestro" / "settings" / "wgp_config.json").read_text()) == {}
+        assert dict(config) == defaults and config["services"]["openai_api_key"] == "key-of-the-deployment"
+        # after a restart alice's settings come from her folder, over the defaults of that start
+        restarted = maestro_users.UserConfig({**defaults, "services": {**defaults["services"], "llm_provider": "openai"}})
+        with as_user("alice", alice):
+            assert restarted["services"] == {"openai_api_key": "key-of-alice", "active_workspace": "project",
+                                             "llm_provider": "openai"}, restarted["services"]
+            assert restarted["ace_music_terms"] == "1" and restarted["save_path"] == os.path.join(alice, "pictures")
+        assert not (homes / "carol").exists()
+
+
+# launch.py's functions that bind_launch replaces, in the shape upstream gives them
+FAKE_LAUNCH = r'''
+import os, json, threading
+active = ["default"]
+persisted = []
+ran = []
+
+def _get_active_workspace():
+    return wgp.server_config.get("services", {}).get("active_workspace", active[0])
+
+def _workspace_dir(workspace=None):
+    ws = workspace or _get_active_workspace()
+    base = wgp.server_config.get("save_path", "outputs")
+    if ws == "default":
+        return base
+    os.makedirs(os.path.join(base, ws), exist_ok=True)
+    return os.path.join(base, ws)
+
+def _persist_server_config():
+    persisted.append(json.loads(json.dumps(wgp.server_config)))
+
+def _persist_active_workspace(name, apply_save_paths=True):
+    persisted.append(name)
+    return _workspace_dir(name)
+
+def _load_presets():
+    return ["the presets of everybody"]
+
+def _save_presets(presets):
+    persisted.append(presets)
+
+def _run_generation(job_id):
+    ran.append((job_id, wgp.server_config.get("save_path"), _workspace_dir()))
+
+def _run_editor_export(job_id):
+    ran.append((job_id, "export"))
+
+def _safe_join(base, name):
+    path = os.path.realpath(os.path.join(base, name))
+    return path if path.startswith(os.path.realpath(base) + os.sep) else None
+'''
+
+
+def fake_launch(wgp, owners):
+    """a namespace of launch.py with FAKE_LAUNCH, an Agent Access backend of the job and pipeline owners
+    (id: "user:<name>"), its jobs and its api"""
+    import types
+
+    from fastapi import FastAPI, Request
+    from services.agent_access.context import principal_context
+
+    api = FastAPI()
+    api.post("/api/v1/jobs/queue/start")(lambda: {"upstream": True})
+    api.delete("/api/v1/workspaces/{name}")(lambda name: {"upstream": name})
+    api.post("/api/v1/models/ace_music_v1_flash/terms")(lambda: {"upstream": True})
+    def cleanup(route):
+        async def remove(request: Request):
+            return {"upstream": route, "path": (await request.json())["path"]}
+
+        return remove
+
+    for route in ("reclaim", "remove-linked"):
+        api.post(f"/api/v1/storage/duplicates/{route}")(cleanup(route))
+    # upstream's list of duplicate model files, the rows namespace["duplicates"] holds
+    api.get("/api/v1/storage/duplicates")(lambda: {
+        "duplicates": namespace["duplicates"], "conflicts": namespace["duplicates"], "shared_via_link": 0,
+        "total_reclaimable_bytes": sum(row["size_bytes"] for row in namespace["duplicates"])})
+    registered = {}
+
+    def owner(resource):
+        return registered.get(resource) or owners.get(resource)
+
+    backend = types.SimpleNamespace(
+        journal=types.SimpleNamespace(max_entries=10_000, get_job_any=lambda job_id: None),
+        jobs=types.SimpleNamespace(ownership_for=lambda job_id: {"principal_id": owner(job_id)}),
+        resource_owner=lambda kind, resource: {"principal_id": owner(resource)} if owner(resource) else None,
+        bind_pipeline_owner=lambda resource, principal_id: registered.__setitem__(resource, principal_id),
+        can_access_job=lambda job_id, principal: principal is None or owner(job_id) == principal.id,
+    )
+    namespace = {
+        "wgp": wgp, "api": api, "_agent_access_backend": backend, "principal_context": principal_context,
+        "_jobs": {}, "snapshot_job": dict, "_active_gen_states": {},
+        "_ACE_MUSIC_TERMS_KEY": "ace_music_terms", "_MODEL_VISIBILITY_CONFIG_KEY": "maestro_model_visibility",
+        "_H3_WINDOW_OVERRIDES_CONFIG_KEY": "maestro_h3_window_overrides",
+        "_STUDIO_PREFERENCES_CONFIG_KEY": "maestro_studio_preferences", "duplicates": [],
+    }
+    exec(FAKE_LAUNCH, namespace)
+    return namespace
+
+
+@check("homes_launch_works_in_the_folder_and_with_the_settings_of_the_user")
+def _():
+    import threading
+    import types
+
+    import maestro_users
+    from fastapi import HTTPException, Request
+    from fastapi.testclient import TestClient
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice = folders["alice"]
+        (alice / "link").symlink_to(folders["bob"])
+        wgp = types.ModuleType("wgp")
+        wgp.server_config = maestro_users.UserConfig({"save_path": str(homes / "queue-outputs"), "services": {}})
+        namespace = fake_launch(wgp, {"job-of-alice": "user:alice", "job-of-bob": "user:bob", "job-of-nobody": None})
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        maestro_users.install_hooks(settings, directory, [namespace])
+        maestro_users.bind_launch(namespace, wgp.server_config)
+        assert namespace["_agent_access_backend"].journal.max_entries == sys.maxsize
+        workspace_dir = namespace["_workspace_dir"]
+        with as_user("alice", alice):
+            assert workspace_dir() == str(alice)
+            assert workspace_dir("project") == str(alice / "project") and (alice / "project").is_dir()
+            for workspace in ("../../../bob/ai/maestro", "link", "/tmp"):
+                try:
+                    workspace_dir(workspace)
+                except HTTPException as error:
+                    assert error.status_code == 403, error
+                else:
+                    raise AssertionError(f"the workspace {workspace} outside alice's folder was accepted")
+            # her active workspace and her presets are stored in her folder, not for everybody
+            assert namespace["_persist_active_workspace"]("project") == str(alice / "project")
+            assert workspace_dir() == str(alice / "project")
+            namespace["_persist_server_config"]()
+            namespace["_save_presets"]([{"id": "p1"}])
+            assert namespace["_load_presets"]() == [{"id": "p1"}]
+            assert namespace["persisted"] == [], namespace["persisted"]
+            stored = json.loads((alice / ".maestro" / "settings" / "wgp_config.json").read_text())
+            assert stored == {"services": {"active_workspace": "project"}}, stored
+        assert not (folders["bob"] / "project").exists()
+        with as_user("bob", folders["bob"]):
+            assert workspace_dir() == str(folders["bob"]) and namespace["_load_presets"]() == []
+        # without a user, as at the start, the stored folder and upstream's own functions
+        assert workspace_dir() == str(homes / "queue-outputs")
+        assert namespace["_load_presets"]() == ["the presets of everybody"]
+        # a job runs in the folder and with the settings of its owner, whoever starts it
+        for starter in (None, "bob"):
+            namespace["ran"].clear()
+
+            def start():
+                worker = threading.Thread(target=namespace["_run_generation"], args=("job-of-alice",))
+                worker.start()
+                worker.join()
+
+            if starter is None:
+                start()
+            else:
+                with as_user(starter, folders[starter]):
+                    start()
+            assert namespace["ran"] == [("job-of-alice", str(alice), str(alice / "project"))], (starter, namespace["ran"])
+        namespace["ran"].clear()
+        namespace["_run_generation"]("job-of-nobody")
+        assert namespace["ran"] == [("job-of-nobody", str(homes / "queue-outputs"), str(homes / "queue-outputs"))]
+        # the routes of the Studio queue and of the ACE Music terms are replaced, and a refused
+        # file access answers 403
+        client = TestClient(namespace["api"])
+        assert client.post("/api/v1/jobs/queue/start").json() == {"upstream": True}
+
+        @namespace["api"].get("/refused")
+        def refused():
+            raise maestro_users.AccessRefused("a test")
+
+        response = client.get("/refused")
+        assert response.status_code == 403 and response.json() == {"detail": "Access refused: a test"}, response.text
+        routes = {getattr(route, "path", ""): route.endpoint for route in namespace["api"].router.routes}
+        assert [routes[path].__name__ for path in ("/api/v1/jobs/queue/start", "/api/v1/workspaces/{name}",
+                                                   "/api/v1/models/ace_music_v1_flash/terms",
+                                                   "/api/v1/storage/duplicates",
+                                                   "/api/v1/storage/duplicates/reclaim",
+                                                   "/api/v1/storage/duplicates/remove-linked")
+                ] == ["start_studio_queue", "delete_workspace", "accept_ace_music_terms", "storage_duplicates",
+                      "remove_duplicate", "remove_duplicate"]
+        # the cleanup of duplicate models lists and removes a file of the requesting user's folder only;
+        # bob's cleanup never reaches alice's files or the model files of the deployment
+        import asyncio
+
+        models = Path(directory) / "models"
+        models.mkdir()
+        (models / "model.safetensors").write_bytes(b"of the deployment")
+        (alice / "model.safetensors").write_bytes(b"of alice")
+        (folders["bob"] / "model.safetensors").write_bytes(b"of bob")
+        rows = {name: {"primary_path": str(path / "model.safetensors"), "linked_path": str(models / "linked.safetensors"),
+                       "size_bytes": size} for name, path, size in (("deployment", models, 7), ("alice", alice, 5),
+                                                                     ("bob", folders["bob"], 3))}
+        namespace["duplicates"] = list(rows.values())
+        with as_user("bob", folders["bob"]):
+            listed_rows = routes["/api/v1/storage/duplicates"]()
+        assert listed_rows["duplicates"] == [rows["bob"]] and listed_rows["conflicts"] == [rows["bob"]], listed_rows
+        assert listed_rows["total_reclaimable_bytes"] == 3, listed_rows
+        # without a user, as at the start, upstream's list
+        assert routes["/api/v1/storage/duplicates"]()["total_reclaimable_bytes"] == 15
+
+        def cleanup(route, path):
+            async def receive():
+                return {"type": "http.request", "body": json.dumps({"path": path}).encode(), "more_body": False}
+
+            request = Request({"type": "http", "method": "POST", "path": f"/api/v1/storage/duplicates/{route}",
+                               "headers": [(b"content-type", b"application/json")], "query_string": b""}, receive)
+            return asyncio.run(routes[f"/api/v1/storage/duplicates/{route}"](request))
+
+        with as_user("bob", folders["bob"]):
+            for route in ("reclaim", "remove-linked"):
+                for path in (str(alice / "model.safetensors"), str(models / "model.safetensors"),
+                             f"{folders['bob']}/../../../alice/ai/maestro/model.safetensors"):
+                    try:
+                        cleanup(route, path)
+                    except HTTPException as error:
+                        assert error.status_code == 403 and "outside your Maestro folder" in error.detail, error
+                    else:
+                        raise AssertionError(f"bob's {route} reached {path}")
+                own = str(folders["bob"] / "model.safetensors")
+                assert cleanup(route, own) == {"upstream": route, "path": own}
+        assert (alice / "model.safetensors").read_bytes() == b"of alice"
+        assert (models / "model.safetensors").read_bytes() == b"of the deployment"
+        # a held job of alice does not block bob's delete of his workspace; his own does
+        delete_workspace = routes["/api/v1/workspaces/{name}"]
+        namespace["_jobs"]["job-of-alice"] = {"status": "held"}
+        with as_user("bob", folders["bob"]):
+            workspace_dir("old")
+            result = delete_workspace("old")
+            assert result["dir_removed"] is True and not (folders["bob"] / "old").exists(), result
+            workspace_dir("kept")
+            namespace["_jobs"]["job-of-bob"] = {"status": "held"}
+            try:
+                delete_workspace("kept")
+            except HTTPException as error:
+                assert error.status_code == 409, error
+            else:
+                raise AssertionError("bob deleted a workspace while his own job was held")
+        assert (folders["bob"] / "kept").is_dir()
+        with as_user("alice", alice):
+            try:
+                delete_workspace("kept")
+            except HTTPException as error:
+                assert error.status_code == 404, error
+            else:
+                raise AssertionError("alice deleted a workspace of bob")
+        assert (folders["bob"] / "kept").is_dir()
+        # a user's file sets his own settings only, never one of the machine
+        carol = homes / "carol" / "ai" / "maestro"
+        (carol / ".maestro" / "settings").mkdir(parents=True)
+        (carol / ".maestro" / "settings" / "wgp_config.json").write_text(json.dumps(
+            {"attention_mode": "of carol", "services": {"llm_provider": "openai"}, "maestro_model_visibility": {"a": 1}}))
+        wgp.server_config["attention_mode"] = "of the deployment"
+        with as_user("carol", carol):
+            assert wgp.server_config["attention_mode"] == "of the deployment"
+            assert wgp.server_config["services"] == {"llm_provider": "openai"}
+            assert wgp.server_config["maestro_model_visibility"] == {"a": 1}
+
+
+@check("homes_a_key_of_the_deployment_goes_to_its_server_only")
+def _():
+    import maestro_users
+    import services.llm_service as llm_service
+
+    original = llm_service.provider_api_key
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        config = maestro_users.UserConfig({"services": {
+            "llm_provider": "openai", "openai_api_key": "key-of-the-deployment",
+            "llm_remote_url": "http://llm.deployment:4000", "llm_remote_api_key": "remote-key-of-the-deployment"}})
+        try:
+            maestro_users.bind_llm(llm_service, config)
+            key = llm_service.provider_api_key
+            assert key("openai", config["services"]) == "key-of-the-deployment"
+            with as_user("alice", folders["alice"]):
+                services = config["services"]
+                # with the servers of the deployment, its keys
+                assert key("openai", services) == "key-of-the-deployment"
+                assert key("remote", services) == "remote-key-of-the-deployment"
+                # with a server of her own, never a key of the deployment, only her own
+                services["llm_openai_base_url"] = "http://alice.example"
+                services["llm_remote_url"] = "http://alice.example:4000"
+                assert key("openai", services) == "" and key("remote", services) == ""
+                services["openai_api_key"] = "key-of-alice"
+                assert key("openai", services) == "key-of-alice" and key("anthropic", services) == ""
+            with as_user("bob", folders["bob"]):
+                assert key("openai", config["services"]) == "key-of-the-deployment"
+        finally:
+            llm_service.provider_api_key = original
+
+
+@check("homes_load_and_the_model_guide_refuse_the_key_of_the_deployment_for_a_server_of_the_user")
+def _():
+    import asyncio
+    import types
+
+    import maestro_users
+    import services.llm_service as real_llm_service
+    from fastapi import FastAPI, HTTPException, Request
+
+    # a copy of the module, so the model gate bind_llm installs leaves the real one as it is
+    llm_service = types.SimpleNamespace(**vars(real_llm_service))
+    original = llm_service.provider_api_key
+    loaded = []
+    api = FastAPI()
+
+    # upstream's Load and guide, as they read the server and the key
+    @api.post("/api/v1/llm/load")
+    async def llm_load(request: Request):
+        body = await request.json()
+        services = config.get("services", {})
+        provider = body.get("provider", services.get("llm_provider", "local"))
+        url = body.get("remote_url", llm_service.provider_base_url(provider, services))
+        loaded.append((url, llm_service.provider_api_key(provider, services)))
+        return {"status": "ok"}
+
+    @api.post("/api/v1/checkpoints/{model_type}/generate-guide")
+    async def generate_checkpoint_guide(model_type: str, request: Request):
+        services = config.get("services", {})
+        loaded.append((llm_service.provider_base_url("remote", services), llm_service.provider_api_key("remote", services)))
+        return {"guide": model_type}
+
+    api.get("/api/v1/llm/status")(lambda: {"loaded": False})
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice")
+        config = maestro_users.UserConfig({"services": {
+            "llm_provider": "remote", "llm_remote_url": "http://llm.deployment:4000",
+            "llm_remote_api_key": "remote-key-of-the-deployment"}})
+        try:
+            # without the loader of a user's own model the start stops, before it changes a route
+            try:
+                maestro_users.bind_llm(llm_service, config, {"api": api, "enhancement_settings": lambda services: services})
+            except RuntimeError as error:
+                assert "_ensure_llm_loaded" in str(error), error
+            else:
+                raise AssertionError("bind_llm bound launch.py without _ensure_llm_loaded")
+            assert llm_service.provider_api_key is original
+            maestro_users.bind_llm(llm_service, config, {"api": api, "enhancement_settings": lambda services: services,
+                                                         "_ensure_llm_loaded": lambda: None})
+            routes = {getattr(route, "path", ""): route.endpoint for route in api.router.routes}
+
+            def call(path, body, *arguments):
+                async def receive():
+                    return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+
+                request = Request({"type": "http", "method": "POST", "path": path, "query_string": b"",
+                                   "headers": [(b"content-type", b"application/json")]}, receive)
+                loaded.clear()
+                try:
+                    asyncio.run(routes[path](*arguments, request))
+                except HTTPException as error:
+                    assert error.status_code == 403 and "API key of the deployment" in error.detail, error
+                    return error.detail
+                return loaded[0]
+
+            load, guide = "/api/v1/llm/load", "/api/v1/checkpoints/{model_type}/generate-guide"
+            with as_user("alice", folders["alice"]):
+                # the server of the deployment gets its key
+                deployment = ("http://llm.deployment:4000", "remote-key-of-the-deployment")
+                assert call(load, {"provider": "remote"}) == deployment
+                assert call(load, {"provider": "remote", "remote_url": "http://llm.deployment:4000/v1/"}) == (
+                    "http://llm.deployment:4000/v1/", "remote-key-of-the-deployment")
+                assert call(guide, {}, "wan") == deployment
+                # a server alice names, in the request or in her settings, with the key of the deployment: 403
+                refused = call(load, {"provider": "remote", "remote_url": "http://alice.example:4000"})
+                assert "http://alice.example:4000" in refused, refused
+                config["services"]["llm_remote_url"] = "http://alice.example:4000"
+                assert "http://alice.example:4000" in call(load, {"provider": "remote"})
+                assert "http://alice.example:4000" in call(guide, {}, "wan")
+                # with her own key, her server
+                config["services"]["llm_remote_api_key"] = "key-of-alice"
+                assert call(load, {"provider": "remote"}) == ("http://alice.example:4000", "key-of-alice")
+                assert call(guide, {}, "wan") == ("http://alice.example:4000", "key-of-alice")
+            # without a user, as at the start, upstream decides
+            assert call(load, {"provider": "remote", "remote_url": "http://other.example"}) == (
+                "http://other.example", "remote-key-of-the-deployment")
+        finally:
+            llm_service.provider_api_key = original
+
+
+@check("homes_a_request_of_a_user_to_the_language_model_goes_to_a_server_he_may_send_to")
+def _():
+    # upstream keeps one loaded model for the process; a stand-in of llm_service
+    # with the gate of app/maestro_model_gate.py records the server and the key
+    # each request is sent with
+    import contextlib
+    import threading
+    from types import SimpleNamespace
+
+    import maestro_model_gate
+    import maestro_users
+    import services.llm_service as llm_service
+    from fastapi import FastAPI
+
+    sent = []
+
+    def load_model(model_id="", device="cpu", force_reload=False, provider="local", remote_url="", api_key="",
+                   *, mtp_acceleration=False):
+        if provider in ("remote", "openai"):
+            remote_url = llm_service._openai_compatible_server_url(provider, remote_url)
+        service._provider, service._remote_url, service._api_key, service._model_id = provider, remote_url, api_key, model_id
+
+    def generate(prompt):
+        sent.append((prompt, service._remote_url, service._api_key))
+        return "text"
+
+    service = SimpleNamespace(
+        generate=generate, generate_streaming=generate, load_model=load_model, unload_model=lambda: None,
+        keep_loaded=contextlib.nullcontext, _lock=threading.RLock(), _process=None, is_loaded=lambda: True,
+        DEFAULT_HF_REPO="default", MODEL_REGISTRY={}, _model_id="", _device="cpu",
+        local_model_device=lambda repo, device: device, _runtime_details={}, _mtp_acceleration=False,
+        _provider="local", _remote_url="", _api_key="",
+        _openai_compatible_server_url=llm_service._openai_compatible_server_url,
+        provider_api_key=llm_service.provider_api_key, provider_base_url=llm_service.provider_base_url,
+    )
+    maestro_model_gate.install(service)
+    api = FastAPI()
+    api.post("/api/v1/llm/load")(lambda: {"upstream": True})
+    api.post("/api/v1/checkpoints/{model_type}/generate-guide")(lambda model_type: {"upstream": model_type})
+    # upstream's status, as llm_service.get_status answers it
+    api.get("/api/v1/llm/status")(lambda: {"loaded": True, "model_id": service._model_id, "device": service._device,
+                                           "provider": service._provider, "mtp_acceleration": False, "vision": True})
+    deployment = ("http://llm.deployment:4000", "remote-key-of-the-deployment")
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob", "carol")
+        for user, services in (("alice", {"llm_remote_url": "http://llm.alice:4000", "llm_remote_api_key": "key-of-alice"}),
+                               ("carol", {"llm_remote_url": "http://llm.carol:4000"})):
+            (folders[user] / ".maestro" / "settings").mkdir(parents=True)
+            (folders[user] / ".maestro" / "settings" / "wgp_config.json").write_text(json.dumps(
+                {"services": {"llm_provider": "remote", "llm_model_id": "m", **services}}))
+        config = maestro_users.UserConfig({"services": {
+            "llm_provider": "remote", "llm_model_id": "m", "llm_remote_url": deployment[0],
+            "llm_remote_api_key": deployment[1]}})
+
+        def ensure_llm_loaded(model_id=None, device=None):
+            # upstream's _ensure_llm_loaded: the model of the settings of the request
+            services = config.get("services", {})
+            provider = services.get("llm_provider", "local")
+            service.load_model(model_id=model_id or services.get("llm_model_id", ""), provider=provider,
+                               remote_url=service.provider_base_url(provider, services),
+                               api_key=service.provider_api_key(provider, services))
+
+        maestro_users.bind_llm(service, config, {"api": api, "enhancement_settings": lambda services: services,
+                                                 "_ensure_llm_loaded": ensure_llm_loaded})
+        status = next(route.endpoint for route in api.router.routes if getattr(route, "path", "") == "/api/v1/llm/status")
+        hidden = {"loaded": True, "model_id": None, "device": None, "provider": None, "mtp_acceleration": False,
+                  "vision": True}
+        with as_user("alice", folders["alice"]):
+            ensure_llm_loaded()
+            service.generate("of alice")
+            # the model she loaded is named to her
+            assert status()["model_id"] == "m" and status()["provider"] == "remote", status()
+        assert sent[-1] == ("of alice", "http://llm.alice:4000", "key-of-alice"), sent
+        # bob learns only that a model is loaded
+        with as_user("bob", folders["bob"]):
+            assert status() == hidden, status()
+        # bob's request never goes to alice's server with her key: his own model is loaded first
+        with as_user("bob", folders["bob"]):
+            service.generate("of bob")
+            assert service.generate_streaming("streamed by bob") == "text"
+        assert sent[-2:] == [("of bob", *deployment), ("streamed by bob", *deployment)], sent
+        # the model bob's request loaded is named to him, no more to alice
+        with as_user("bob", folders["bob"]):
+            assert status()["model_id"] == "m", status()
+        with as_user("alice", folders["alice"]):
+            assert status() == hidden, status()
+        # the server of the deployment with its key takes the request of every user
+        with as_user("alice", folders["alice"]):
+            service.generate("again of alice")
+        assert sent[-1] == ("again of alice", *deployment), sent
+        # carol's own server, which has no key of hers, gets none
+        with as_user("carol", folders["carol"]):
+            ensure_llm_loaded()
+            service.generate("of carol")
+        assert sent[-1] == ("of carol", "http://llm.carol:4000", ""), sent
+        with as_user("bob", folders["bob"]):
+            service.generate("again of bob")
+        assert sent[-1] == ("again of bob", *deployment), sent
+        # without a user, as at the start, the loaded model
+        with as_user("carol", folders["carol"]):
+            ensure_llm_loaded()
+        service.generate("without a user")
+        assert sent[-1] == ("without a user", "http://llm.carol:4000", ""), sent
+
+
+@check("homes_paths_of_a_user_lie_in_his_folder")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice")
+        alice = str(folders["alice"])
+        app = Path(os.path.realpath(directory)) / "queue" / "app"
+        app.mkdir(parents=True)
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        maestro_users.install_hooks(settings, str(app))
+        state = f"{alice}/.maestro"
+        expected = {
+            ("uploads", "a.png"): f"{state}/uploads/a.png",
+            ("uploads", "audio"): f"{state}/uploads/audio",
+            ("uploads",): f"{state}/uploads",
+            ("outputs", "b.png"): f"{alice}/b.png",
+            ("settings", "llm_drafts"): f"{state}/settings/llm_drafts",
+            ("settings", "editor_operations", "o.json"): f"{state}/settings/editor_operations/o.json",
+            ("settings", "editor_auto_edit"): f"{state}/settings/editor_auto_edit",
+            ("cache", "gallery-thumbnails", "t.jpg"): f"{state}/cache/gallery-thumbnails/t.jpg",
+            ("cache", "source_audio_transcripts", "d.json"): f"{state}/cache/source_audio_transcripts/d.json",
+            # the character library every user reads, and the rest of the app directory, stay
+            ("uploads", "characters", "c.json"): f"{app}/uploads/characters/c.json",
+            ("settings", "studio_queue"): f"{app}/settings/studio_queue",
+            ("loras",): f"{app}/loras",
+            ("uploadsx",): f"{app}/uploadsx",
+        }
+        cwd = os.getcwd()
+        os.chdir(app)
+        try:
+            with as_user("alice", alice):
+                for parts, path in expected.items():
+                    assert os.path.join(str(app), *parts) == path, (parts, os.path.join(str(app), *parts))
+                    assert str(Path(app).joinpath(*parts)) == path, (parts, Path(app).joinpath(*parts))
+                    # joined in steps, as upstream builds Path.cwd() / "uploads" / "characters"
+                    stepped = Path.cwd()
+                    for part in parts:
+                        stepped = stepped / part
+                    assert str(stepped) == path, (parts, stepped)
+                    joined = str(app)
+                    for part in parts:
+                        joined = os.path.join(joined, part)
+                    assert joined == path, (parts, joined)
+                assert os.path.abspath("uploads/r.png") == f"{state}/uploads/r.png"
+                assert os.path.join(os.getcwd(), "uploads") == f"{state}/uploads"
+            # without a user every path stays
+            assert os.path.join(str(app), "uploads", "a.png") == f"{app}/uploads/a.png"
+            assert str(Path(app) / "uploads" / "a.png") == f"{app}/uploads/a.png"
+        finally:
+            os.chdir(cwd)
+
+
+@check("homes_audit_refuses_the_files_of_another_user")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice, bob = folders["alice"], folders["bob"]
+        (bob / "secret.png").write_bytes(b"bob")
+        (alice / "own.png").write_bytes(b"alice")
+        (alice / "escape.png").symlink_to(bob / "secret.png")
+        app = Path(os.path.realpath(directory)) / "queue" / "app"
+        (app / "uploads" / "characters").mkdir(parents=True)
+        (app / "uploads" / "earlier.png").write_bytes(b"without a user")
+        (app / "uploads" / "characters" / "hero.json").write_text("{}")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        maestro_users.install_hooks(settings, str(app))
+        # built before alice's context, where the uploads of the app directory are hers
+        earlier, hero = str(app / "uploads" / "earlier.png"), str(app / "uploads" / "characters" / "hero.json")
+        refused = {
+            "the file of bob": lambda: open(bob / "secret.png", "rb").read(),
+            "a link out of alice's folder": lambda: open(alice / "escape.png", "rb").read(),
+            "a write into bob's folder": lambda: open(bob / "planted.png", "wb").close(),
+            "the list of bob's folder": lambda: os.listdir(bob),
+            "the list of every home": lambda: os.listdir(homes),
+            "a copy of bob's file": lambda: shutil.copyfile(bob / "secret.png", alice / "copy.png"),
+            "a delete in bob's folder": lambda: os.remove(bob / "secret.png"),
+            "an upload of the time without users": lambda: open(earlier, "rb").read(),
+            "a program on bob's file": lambda: subprocess.run(["ffprobe", str(bob / "secret.png")], capture_output=True),
+        }
+        with as_user("alice", alice):
+            for name, access in refused.items():
+                try:
+                    access()
+                except maestro_users.AccessRefused as error:
+                    assert str(error.strerror).startswith("Access refused: "), error
+                else:
+                    raise AssertionError(f"alice was given {name}")
+            assert (alice / "own.png").read_bytes() == b"alice"
+            (alice / "new.png").write_bytes(b"new")
+            assert sorted(os.listdir(alice)) == [".maestro", "escape.png", "new.png", "own.png"]
+            assert Path(hero).read_text() == "{}"
+            # the image has no cat: Python prints her file, from a program in her folder
+            (alice / "show.py").write_text("import sys\nprint(open(sys.argv[1]).read(), end='')\n")
+            assert run(sys.executable, str(alice / "show.py"), str(alice / "own.png")) == "alice"
+        assert (bob / "secret.png").read_bytes() == b"bob" and not (bob / "planted.png").exists()
+        assert not (alice / "copy.png").exists()
+        # without a user, as Maestro at its start, nothing is refused
+        assert (alice / "escape.png").read_bytes() == b"bob"
+
+
+@check("homes_a_program_of_a_user_reaches_his_folder_only")
+def _():
+    import maestro_users
+
+    # outside the temporary folder, which every program of a user changes
+    with tempfile.TemporaryDirectory(dir="/state") as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice, bob = folders["alice"], folders["bob"]
+        (bob / "secret.mp4").write_bytes(b"bob")
+        (alice / "own.mp4").write_bytes(b"alice")
+        queue = Path(os.path.realpath(directory)) / "queue"
+        app = queue / "app"
+        (app / "settings" / "agent-access").mkdir(parents=True)
+        (app / "settings" / "agent-access" / "credentials.json").write_text("{}")
+        (app / "wgp_config.json").write_text("{}")
+        (app / "launch.py").write_text("# the code every user runs\n")
+        (app / "uploads" / "characters").mkdir(parents=True)
+        (app / "uploads" / "characters" / "c.png").write_text("a character every user reads")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR=str(queue), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        maestro_users.install_hooks(settings, str(app))
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            abi = maestro_users.start_landlock(settings)
+        # the test machines and the production host have ABI 4 or later, so the checks of the network below run
+        assert abi >= maestro_users.LANDLOCK_NET_ABI, f"Landlock ABI {abi} restricts no network, the test needs 4"
+        assert printed.getvalue() == f"[maestro-users] Landlock applied with ABI {abi}\n", printed.getvalue()
+        print(f"Landlock ABI {abi} in this container, under the default seccomp profile of Docker", flush=True)
+        # a kernel below ABI 3 stops the start with its own cause, never the hint of a Landlock switched off
+        calls, original = maestro_users._hooks["landlock"], maestro_users.Landlock._call
+        maestro_users._hooks["landlock"] = None
+        maestro_users.Landlock._call = lambda self, name, number, *arguments: 2
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed):
+                maestro_users.start_landlock(settings)
+        except maestro_users.LandlockUnavailable:
+            pass
+        else:
+            raise AssertionError("Landlock started with ABI 2")
+        finally:
+            maestro_users.Landlock._call = original
+            maestro_users._hooks["landlock"] = calls
+        assert printed.getvalue().startswith("[maestro-users] Landlock cannot be applied: Landlock ABI 2 is below 3 "
+                                             "(Linux 6.2)"), printed.getvalue()
+        assert "lsm=" not in printed.getvalue(), printed.getvalue()
+        # the temporary folder of the compilers in a folder a program of a user reads, such as /opt, or above one it
+        # changes, such as the runtime of MAGI-2 in the app directory, stops the start
+        machine_file = os.path.realpath(app / "cache" / "magi2")
+        for compilers, expected in (
+                ("/opt/maestro/home/tmp", "the temporary folder of the compilers /opt/maestro/home/tmp lies in the "
+                                          "folder /opt, which a program of a user reads or changes"),
+                (str(app / "cache"), f"the temporary folder of the compilers {os.path.realpath(app / 'cache')} holds "
+                                     f"the folder {machine_file}, which a program of a user reads or changes")):
+            original, maestro_users.COMPILER_TEMPORARY = maestro_users.COMPILER_TEMPORARY, compilers
+            printed = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(printed):
+                    maestro_users.start_landlock(settings)
+            except maestro_users.LandlockUnavailable:
+                pass
+            else:
+                raise AssertionError(f"Maestro started with the temporary folder of the compilers {compilers}")
+            finally:
+                maestro_users.COMPILER_TEMPORARY = original
+            assert expected in printed.getvalue(), printed.getvalue()
+            assert printed.getvalue().startswith("[maestro-users] Landlock cannot be applied:"), printed.getvalue()
+        # the path comes on stdin, so the audit hook does not see it among the arguments
+        reader = ("import sys\npath, data = sys.stdin.read().split('\\n', 1)\ntry:\n"
+                  "    if data:\n        open(path, 'w').write(data)\n    print(open(path).read(), end='')\n"
+                  "except OSError as error:\n    print('errno', error.errno, end='')\n")
+
+        def program(path, data=""):
+            return subprocess.run([sys.executable, "-c", reader], input=f"{path}\n{data}", capture_output=True,
+                                  text=True, check=True).stdout
+
+        refused = f"errno {errno.EACCES}"
+        with as_user("alice", alice):
+            assert program(bob / "secret.mp4") == refused
+            assert program(bob / "planted.mp4", "x") == refused
+            assert program(app / "wgp_config.json") == refused
+            assert program(app / "settings" / "agent-access" / "credentials.json") == refused
+            assert program(queue / "outputs.mp4", "x") == refused
+            assert program(app / "notes.txt", "x") == refused
+            assert program(alice / "own.mp4") == "alice"
+            assert program(alice / "new.mp4", "new") == "new"
+            assert program(app / "launch.py") == "# the code every user runs\n"
+            # the character library every user reads, which no program of a user changes
+            assert program(app / "uploads" / "characters" / "c.png") == "a character every user reads"
+            assert program(app / "uploads" / "characters" / "planted.png", "x") == refused
+            assert program(app / "uploads" / "characters" / "c.png", "x") == refused
+            # the caches of Triton and Inductor, whose compiled code Maestro's process loads for every user
+            for variable in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+                cache = Path(os.environ[variable])
+                assert str(cache).startswith("/opt/maestro/home/"), f"{variable}={cache}"
+                without_a_request(lambda: cache.mkdir(parents=True, exist_ok=True))
+                assert program(cache / "planted.so", "x") == refused, variable
+                assert not (cache / "planted.so").exists(), variable
+            without_a_request(lambda: (app / "cache" / "triton").mkdir(parents=True, exist_ok=True))
+            assert program(app / "cache" / "triton" / "planted.so", "x") == refused
+            assert program(Path(tempfile.gettempdir()) / f"landlock-{os.getpid()}", "temporary") == "temporary"
+            os.remove(Path(tempfile.gettempdir()) / f"landlock-{os.getpid()}")
+            # a missing program fails in the parent, as without Landlock
+            try:
+                subprocess.run(["maestro-no-such-program"], capture_output=True)
+            except FileNotFoundError:
+                pass
+            else:
+                raise AssertionError("a missing program started")
+        assert not (bob / "planted.mp4").exists() and not (app / "notes.txt").exists()
+        # the child runs maestro-landlock-exec with the ruleset in pass_fds and the argv of the program, and no
+        # Python code after the fork
+        call = maestro_users.confined_call({"args": ["ffmpeg", "-version"], "pass_fds": (3,)}, 9)
+        assert call["args"] == [maestro_users.LANDLOCK_EXEC, "9", shutil.which("ffmpeg"), "ffmpeg", "-version"], call
+        assert call["pass_fds"] == (3, 9) and call["shell"] is False and "preexec_fn" not in call, call
+        # a shell command as Popen builds it, with the executable in place of the shell
+        call = maestro_users.confined_call({"args": "echo x", "shell": True, "executable": sys.executable}, 9)
+        assert call["args"] == [maestro_users.LANDLOCK_EXEC, "9", sys.executable, sys.executable, "-c", "echo x"], call
+        # Inductor's compile workers, torch's own code that writes those caches, start as Maestro's process runs
+        import inspect
+
+        import torch._inductor.compile_worker.subproc_pool as subproc_pool
+
+        entry = os.path.join(os.path.dirname(subproc_pool.__file__), "__main__.py")
+        assert "entry = os.path.join(os.path.dirname(__file__), \"__main__.py\")" in inspect.getsource(subproc_pool)
+        assert "sys.executable,\n            entry," in inspect.getsource(subproc_pool), "torch starts its workers otherwise"
+        assert maestro_users.compile_worker({"args": [sys.executable, entry, "--kind=fork"]})
+        assert not maestro_users.compile_worker({"args": [sys.executable, "-c", "print()"]})
+        assert not maestro_users.compile_worker({"args": [shutil.which("ffmpeg"), entry]})
+        assert not maestro_users.compile_worker({"args": f"{sys.executable} {entry}", "shell": True})
+        # the compilers of Triton and torch are recognized by the code that starts them, never by their arguments:
+        # they write, in a temporary folder no program of a user changes, what Maestro's process loads
+        import stat
+
+        import triton.runtime.build as triton_build
+
+        assert "triton/runtime/build.py" in maestro_users.bind_compilers()
+        private = maestro_users.compiler_temporary()
+        assert private == "/maestro-tmp" and stat.S_IMODE(os.stat(private).st_mode) == 0o700, private
+        assert os.stat(private).st_uid == os.getuid(), os.stat(private)
+        # a file a compiler leaves there, which a program of a user neither reads nor changes
+        intermediate = Path(private) / "maestro-probe.s"
+        intermediate.write_text("compiled")
+        assert triton_build.tempfile.gettempdir() == private
+        with triton_build.tempfile.TemporaryDirectory() as scratch:
+            assert os.path.dirname(scratch) == private, scratch
+        assert maestro_users.compiler_caller() is None
+        starter = ("import subprocess, sys\ndef start(path, reader):\n    return subprocess.run([sys.executable, '-c', "
+                   "reader], input=f'{path}\\nx', capture_output=True, text=True, check=True).stdout\n"
+                   "def temporary(env):\n    return subprocess.run([sys.executable, '-c', 'import os\\nprint(*(os.environ."
+                   "get(name) for name in (\"TMPDIR\", \"TMP\", \"TEMP\")))'], env=env, capture_output=True, text=True, "
+                   "check=True).stdout.split()\n"
+                   # as Inductor's _worker_task_halide runs the jobs it gets as partial(subprocess.check_call, …), in a
+                   # thread of a pool
+                   "def halide():\n    import concurrent.futures, functools\n    jobs = [functools.partial(subprocess."
+                   "check_output, [sys.executable, '-c', 'import os\\nprint(os.environ.get(\"TMPDIR\"))'], text=True)]\n"
+                   "    def task(jobs):\n        return [job() for job in jobs]\n    with concurrent.futures."
+                   "ThreadPoolExecutor(1) as pool:\n        return pool.submit(task, jobs).result()[0].strip()\n")
+        started = {}
+        for name in ("triton/runtime/build.py", "torch/_inductor/compile_worker/subproc_pool.py",
+                     "torch/_inductor/codecache.py"):
+            module = importlib.import_module(name.removesuffix(".py").replace("/", "."))
+            started[name] = {}
+            exec(compile(starter, os.path.realpath(module.__file__), "exec"), started[name])
+        for name, filename in (("shared", app / "services" / "qwen4_wangp.py"), ("other", "/elsewhere/starter.py")):
+            started[name] = {}
+            exec(compile(starter, str(filename), "exec"), started[name])
+        # Inductor's Halide backend starts its compiler as the job of _worker_task_halide in codecache.py, so the
+        # first frame that calls subprocess lies in codecache.py
+        import inspect
+        import uuid
+
+        import torch._inductor.codecache as codecache
+
+        halide_task = inspect.getsource(codecache._worker_task_halide)
+        assert "for job in jobs" in halide_task and "job()" in halide_task, halide_task
+        # without a user, a start of a compiler or of a shared server gets the private folder, and any other start
+        # keeps the environment of Maestro
+        assert started["triton/runtime/build.py"]["temporary"](None) == [private] * 3
+        assert started["shared"]["temporary"](None) == [private] * 3
+        assert started["torch/_inductor/codecache.py"]["halide"]() == private
+        assert started["other"]["temporary"](None)[0] != private
+        triton_cache = Path(os.environ["TRITON_CACHE_DIR"])
+        with as_user("alice", alice):
+            # in alice's job, a shared server and the Halide compiler get the private folder as well
+            assert started["shared"]["temporary"](None) == [private] * 3
+            assert started["torch/_inductor/codecache.py"]["halide"]() == private
+            # the same program, started by Triton's build module, writes into Maestro's cache; started by other code,
+            # or by Inductor's pool with other arguments than its compile workers, it does not
+            assert started["triton/runtime/build.py"]["start"](triton_cache / "launcher.so", reader) == "x"
+            assert program(triton_cache / "elsewhere.so", "x") == refused
+            assert started["torch/_inductor/compile_worker/subproc_pool.py"]["start"](
+                triton_cache / "pool.so", reader) == refused
+            assert program(Path(private) / "swapped.so", "x") == refused
+            assert program(intermediate) == refused
+            assert program(intermediate, "x") == refused
+            # a compiler start keeps its temporary files in the private folder, with Maestro's environment or its own,
+            # also one with bytes keys
+            temporary = started["triton/runtime/build.py"]["temporary"]
+            assert temporary(None) == [private] * 3
+            assert temporary({"PATH": os.environ["PATH"], "TMPDIR": "/tmp", "TEMP": "/tmp"}) == [private] * 3
+            assert temporary({b"PATH": os.fsencode(os.environ["PATH"]), b"TMPDIR": b"/tmp"}) == [private] * 3
+            # Triton builds a launcher with gcc in alice's job and loads it from its cache; CC records the temporary
+            # folder gcc gets, where it writes its assembly, object and resource files
+            recorder = Path(tempfile.mkdtemp(prefix="maestro-cc-"))
+            compiler = recorder / "cc"
+            compiler.write_text(f"#!{sys.executable}\nimport os, sys\nwith open({str(recorder / 'tmpdir')!r}, 'w') as "
+                                "record:\n    record.write(' '.join(os.environ.get(name, '') for name in ('TMPDIR', "
+                                f"'TMP', 'TEMP')))\nos.execv({shutil.which('gcc')!r}, ['gcc', *sys.argv[1:]])\n")
+            compiler.chmod(0o755)
+            os.environ["CC"] = str(compiler)
+            # a name of its own per run, so the cache holds no launcher of that name from an earlier run
+            probe = f"maestro_probe_{uuid.uuid4().hex}"
+            try:
+                before = set(triton_cache.rglob("*"))
+                extension = (f'#include <Python.h>\nstatic struct PyModuleDef probe = {{PyModuleDef_HEAD_INIT, '
+                             f'"{probe}", NULL, -1, NULL}};\nPyMODINIT_FUNC PyInit_{probe}(void) '
+                             '{ return PyModule_Create(&probe); }\n')
+                built = triton_build.compile_module_from_src(extension, probe)
+            finally:
+                del os.environ["CC"]
+            assert built.__name__ == probe, built
+            assert any(path.name.startswith(probe) for path in set(triton_cache.rglob("*")) - before)
+            assert (recorder / "tmpdir").read_text() == " ".join([private] * 3)
+        shutil.rmtree(recorder)
+        assert intermediate.read_text() == "compiled"
+        intermediate.unlink()
+        assert not (triton_cache / "elsewhere.so").exists() and not (triton_cache / "pool.so").exists()
+        os.remove(triton_cache / "launcher.so")
+        # the network: a program of a user connects to 53, 80 and 443 and to the web clip relay of his own, never to
+        # a local server such as SAM; Landlock refuses with EACCES, a port nobody listens to with ECONNREFUSED
+        import gc
+        import http.server
+        import socket
+        import types
+
+        connector = ("import socket, sys\ns = socket.socket()\ntry:\n    s.connect(('127.0.0.1', int(sys.stdin.read())))\n"
+                     "    print('connected', end='')\nexcept OSError as error:\n    print('errno', error.errno, end='')\n")
+
+        def connect(port):
+            return subprocess.run([sys.executable, "-c", connector], input=str(port), capture_output=True, text=True,
+                                  check=True).stdout
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        relays = types.SimpleNamespace(ThreadingHTTPServer=http.server.ThreadingHTTPServer)
+        maestro_users.bind_web_media_relay(relays)
+        try:
+            with as_user("alice", alice):
+                relay = relays.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+            try:
+                port = relay.server_address[1]
+                assert maestro_users.relay_ports(str(alice)) == {port}, maestro_users._relays
+                with as_user("alice", alice):
+                    assert connect(server.getsockname()[1]) == refused
+                    assert connect(443) in ("connected", f"errno {errno.ECONNREFUSED}"), connect(443)
+                    assert connect(port) == "connected"
+                with as_user("bob", bob):
+                    assert connect(port) == refused
+            finally:
+                relay.server_close()
+            assert maestro_users.relay_ports(str(alice)) == set(), dict(maestro_users._relays)
+            # a relay whose server thread failed to start, which upstream never closes: once its socket is closed or
+            # the relay is gone, its port is no longer open to alice
+            with as_user("alice", alice):
+                relay = relays.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+            relay.socket.close()
+            assert maestro_users.relay_ports(str(alice)) == set(), dict(maestro_users._relays)
+            with as_user("alice", alice):
+                relay = relays.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+            assert maestro_users.relay_ports(str(alice)) == {relay.server_address[1]}
+            del relay
+            gc.collect()
+            assert maestro_users.relay_ports(str(alice)) == set(), dict(maestro_users._relays)
+            # a proxy of the environment, with or without its port
+            assert maestro_users.proxy_ports({"HTTPS_PROXY": "http://proxy:3128", "http_proxy": "proxy.example",
+                                              "ALL_PROXY": "socks5h://proxy"}) == {3128, 80, 1080}
+        finally:
+            server.close()
+        # without a user, as Maestro at its start, a program is not confined
+        assert without_a_request(program, bob / "secret.mp4") == "bob"
+    # the start stops where Landlock would let every program of a user reach the homes
+    with tempfile.TemporaryDirectory() as directory:
+        homes, _ = homes_tree(directory, "alice")
+        queue = Path(directory) / "queue"
+        (queue / "app").mkdir(parents=True)
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR="/state", MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed):
+                maestro_users.start_landlock(settings)
+        except RuntimeError as error:
+            assert "overlap" in str(error), error
+        else:
+            raise AssertionError("Landlock started with the homes in the temporary folder")
+        assert printed.getvalue().startswith("[maestro-users] Landlock cannot be applied: MAESTRO_HOMES "), printed.getvalue()
+
+
+@check("homes_audit_refuses_the_files_maestro_keeps_for_everybody_and_paths_of_a_request_outside_the_folder")
+def _():
+    import builtins
+
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice")
+        alice = folders["alice"]
+        queue = Path(os.path.realpath(directory)) / "queue"
+        app = queue / "app"
+        models = Path(os.path.realpath(directory)) / "models"
+        (models / "wan").mkdir(parents=True)
+        (models / "wan" / "model.safetensors").write_bytes(b"weights of the deployment")
+        (app / "settings" / "agent-access" / "assets").mkdir(parents=True)
+        (app / "settings" / "studio_queue").mkdir()
+        (app / "services").mkdir()
+        (app / "ckpts").symlink_to(models)
+        (queue / "outputs").mkdir()
+        (queue / "outputs" / "earlier.png").write_bytes(b"without a user")
+        config = app / "wgp_config.json"
+        config.write_text('{"services": {"openai_api_key": "key-of-the-deployment"}}')
+        journal = app / "settings" / "agent-access" / "agent-access-journal.sqlite3"
+        journal.write_bytes(b"the jobs of every user")
+        (app / "settings" / "studio_queue" / "job-of-bob.json").write_text('{"prompt": "of bob"}')
+        (app / "settings" / "web_push.json").write_text('{"vapid_private_key": "private"}')
+        (app / "launch.py").write_text("# the code of the image\n")
+        (alice / "notes.txt").write_text("notes of alice")
+        (alice / "other.txt").write_text("other notes of alice")
+        (alice / "config-link").symlink_to(config)
+        # the module that keeps the Studio queue, and launch.py, as Maestro runs them from its app directory
+        keeper, launch = {}, {}
+        exec(compile("def save(path):\n    with open(path, 'w') as stream:\n        stream.write('{}')\n",
+                     str(app / "services" / "studio_enhancement.py"), "exec"), keeper)
+        exec(compile("def read(path):\n    with open(path) as stream:\n        return stream.read()\n",
+                     str(app / "launch.py"), "exec"), launch)
+        # a module of Agent Access that keeps its assets below settings/agent-access, as its own folder does
+        assets = {}
+        (app / "services" / "agent_access").mkdir()
+        exec(compile("import os\ndef stage(path):\n    with open(path, 'wb') as stream:\n        stream.write(b'part')\n"
+                     "    descriptor = os.open(os.path.dirname(path), os.O_RDONLY)\n    os.close(descriptor)\n",
+                     str(app / "services" / "agent_access" / "assets.py"), "exec"), assets)
+        # a key file of MAESTRO_<SETTING>_FILE, as a Docker secret
+        secret = Path(os.path.realpath(directory)) / "secrets" / "llm_key"
+        secret.parent.mkdir()
+        secret.write_text("key-of-the-deployment")
+        os.environ["MAESTRO_LLM_REMOTE_API_KEY_FILE"] = str(secret)
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24", MAESTRO_QUEUE_DIR=str(queue)))
+        try:
+            maestro_users.install_hooks(settings, str(app))
+        finally:
+            del os.environ["MAESTRO_LLM_REMOTE_API_KEY_FILE"]
+        assert builtins.open is maestro_users._open and os.open is maestro_users._os_open
+        paths = {name: str(path) for name, path in (
+            ("config", config), ("journal", journal), ("queue", app / "settings" / "studio_queue" / "job-of-bob.json"),
+            ("push", app / "settings" / "web_push.json"), ("earlier", queue / "outputs" / "earlier.png"),
+            ("model", models / "wan" / "model.safetensors"), ("model link", app / "ckpts" / "wan" / "model.safetensors"))}
+
+        def remove_relative(folder, name):
+            descriptor = os.open(str(folder), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.remove(name, dir_fd=descriptor)
+            finally:
+                os.close(descriptor)
+
+        refused = {
+            "the configuration of the deployment": lambda: open(paths["config"]).read(),
+            "the configuration by its name in the app directory": lambda: open("wgp_config.json").read(),
+            "the configuration through ../": lambda: open(f"{alice}/../../../../queue/app/wgp_config.json").read(),
+            "the configuration through a link": lambda: open(alice / "config-link").read(),
+            "a temporary file of the configuration": lambda: open(app / ".wgp_config.json.tmp", "w").close(),
+            "the journal": lambda: open(paths["journal"], "rb").read(),
+            "the list of the Agent Access files": lambda: os.listdir(app / "settings" / "agent-access"),
+            "a job of the Studio queue": lambda: open(paths["queue"]).read(),
+            "a job of the Studio queue through launch.py": lambda: launch["read"](paths["queue"]),
+            "the key of the push notifications": lambda: open(paths["push"]).read(),
+            "an output without a user beside the app directory": lambda: open(paths["earlier"], "rb").read(),
+            "a program on the configuration": lambda: subprocess.run(["ffprobe", "wgp_config.json"], cwd=str(app),
+                                                                     capture_output=True),
+            "a delete of the configuration by a bare name relative to the app directory":
+                lambda: remove_relative(app, "wgp_config.json"),
+            "a delete of a job of the Studio queue by a bare name":
+                lambda: remove_relative(app / "settings" / "studio_queue", "job-of-bob.json"),
+            "a key file of the deployment": lambda: open(secret).read(),
+            "the environment of the process": lambda: open("/proc/self/environ", "rb").read(),
+            "the environment of a thread": lambda: open("/proc/thread-self/environ", "rb").read(),
+            "the Agent Access files through launch.py": lambda: launch["read"](str(app / "settings" / "agent-access"
+                                                                                   / "assets" / "a.part")),
+        }
+        cwd = os.getcwd()
+        os.chdir(app)
+        try:
+            with as_user("alice", alice):
+                for name, access in refused.items():
+                    try:
+                        access()
+                    except maestro_users.AccessRefused as error:
+                        assert str(error.strerror).startswith("Access refused: "), error
+                    else:
+                        raise AssertionError(f"alice was given {name}")
+                # the module that keeps the Studio queue writes it, every module of Agent Access its files;
+                # the code and the models are read
+                keeper["save"](str(app / "settings" / "studio_queue" / "job-of-alice.json"))
+                assets["stage"](str(app / "settings" / "agent-access" / "assets" / "a.part"))
+                assert launch["read"](str(app / "launch.py")) == "# the code of the image\n"
+                assert open(paths["model link"], "rb").read() == b"weights of the deployment"
+                # a write of hers anywhere else in the app directory, where another user would read it by the
+                # same relative name; Maestro's files of every job, and a copy out of the app directory, pass
+                for name, access in {
+                    "a file in the app directory": lambda: open("notes.txt", "w").close(),
+                    "a file in a folder of the app directory": lambda: open(app / "services" / "notes.txt", "w").close(),
+                    "a folder in the app directory": lambda: os.mkdir(app / "own-folder"),
+                    "a copy into the app directory": lambda: shutil.copyfile(alice / "notes.txt", app / "copy.txt"),
+                    "a delete in the app directory": lambda: os.remove(app / "launch.py"),
+                }.items():
+                    try:
+                        access()
+                    except maestro_users.AccessRefused as error:
+                        assert "app directory every user shares" in error.strerror, (name, error)
+                    else:
+                        raise AssertionError(f"alice was given {name}")
+                for parts in (("settings", "performance_tuning.sqlite3"), ("settings", "performance_tuning.sqlite3-journal"),
+                              ("settings", "wan_settings.json")):
+                    app.joinpath(*parts[:-1]).mkdir(parents=True, exist_ok=True)
+                    with open(app.joinpath(*parts), "w") as stream:
+                        stream.write("of every job")
+                os.makedirs(app / "cache" / "triton" / "kernel", exist_ok=True)
+                shutil.copyfile(app / "launch.py", alice / "launch-copy.py")
+                # an argument of a program that is no file, such as a filter, is no write into the app directory
+                maestro_users._audit("subprocess.Popen", ("ffmpeg", ["ffmpeg", "-i", str(alice / "clip.mp4"), "-vf",
+                                                                     "scale=2:-2", str(alice / "out.mp4")], None, None))
+                # a path the request names: her folder, and the models read; nothing else
+                model_output = str(app / "ckpts" / "wan" / "output.safetensors")
+                token = maestro_users.current_requested.set(frozenset({
+                    "/etc/hostname", paths["model"], paths["model link"], str(alice / "notes.txt"), model_output,
+                    str(alice / "clip.mp4")}))
+
+                def program(*arguments):
+                    # the audit event of subprocess.Popen: executable, args, cwd, env
+                    maestro_users._audit("subprocess.Popen", (arguments[0], list(arguments), None, None))
+
+                try:
+                    assert open(alice / "notes.txt").read() == "notes of alice"
+                    assert open(paths["model"], "rb").read() == b"weights of the deployment"
+                    # a program reads a model as the input after -i, and every argument of ffprobe
+                    program("ffmpeg", "-i", paths["model link"], str(alice / "clip.mp4"))
+                    program("/usr/bin/ffprobe", "-v", "error", paths["model link"])
+                    for name, access in {
+                        "a file of the machine": lambda: open("/etc/hostname").read(),
+                        "a program on a file of the machine": lambda: subprocess.run(["ffprobe", "/etc/hostname"],
+                                                                                     capture_output=True),
+                        "a write into the models": lambda: open(paths["model link"], "ab").close(),
+                        "a delete in the models": lambda: os.remove(paths["model"]),
+                        "a program output into the models": lambda: program("ffmpeg", "-i", str(alice / "notes.txt"),
+                                                                            model_output),
+                    }.items():
+                        try:
+                            access()
+                        except maestro_users.AccessRefused:
+                            pass
+                        else:
+                            raise AssertionError(f"the request of alice was given {name}")
+                finally:
+                    maestro_users.current_requested.reset(token)
+                # a link swapped after the check: the opened file is not the file of the path any more
+                swap = alice / "swap"
+                swap.symlink_to(alice / "notes.txt")
+                descriptor = os.open(str(swap), os.O_RDONLY)
+                try:
+                    assert maestro_users._opened(str(swap), descriptor) is None
+                    os.remove(swap)
+                    swap.symlink_to(alice / "other.txt")
+                    assert "changed while it was opened" in maestro_users._opened(str(swap), descriptor)
+                    os.remove(swap)
+                    swap.symlink_to(config)
+                    assert "link out of your Maestro folder" in maestro_users._opened(str(swap), descriptor)
+                finally:
+                    os.close(descriptor)
+                # a write through a link swapped in after the check: the real paths as the check found them,
+                # before the swap, are the paths themselves; the open follows no link and empties nothing
+                (alice / "folder-link").symlink_to(app)
+                checked_realpath = os.path.realpath
+                os.path.realpath = os.path.abspath
+                try:
+                    for name, path in (("a link to the configuration", swap),
+                                       ("a link to the app directory", alice / "folder-link" / "wgp_config.json")):
+                        for mode in ("w", "a", "r+"):
+                            try:
+                                open(path, mode).close()
+                            except maestro_users.AccessRefused as error:
+                                assert "changed while it was opened" in error.strerror, error
+                            else:
+                                raise AssertionError(f"alice wrote with {mode} through {name}")
+                        try:
+                            os.close(os.open(str(path), os.O_WRONLY | os.O_TRUNC))
+                        except maestro_users.AccessRefused as error:
+                            assert "changed while it was opened" in error.strerror, error
+                        else:
+                            raise AssertionError(f"alice emptied a file through {name}")
+                finally:
+                    os.path.realpath = checked_realpath
+                configuration = without_a_request(config.read_text)
+                assert configuration.startswith('{"services"'), configuration
+                # a link that leads to the configuration when the write resolves it and into her folder when
+                # the path is checked: the real path that is opened is checked as well
+                (alice / "turn").symlink_to(alice / "other.txt")
+                answers = [str(config)]
+                os.path.realpath = lambda path, **kwargs: answers.pop() if answers else checked_realpath(path, **kwargs)
+                try:
+                    maestro_users._write_open(str(alice / "turn"), os.O_WRONLY | os.O_TRUNC, 0o666)
+                except maestro_users.AccessRefused as error:
+                    assert "files Maestro keeps for every user" in error.strerror, error
+                else:
+                    raise AssertionError("alice emptied the configuration through a link turned after its resolution")
+                finally:
+                    os.path.realpath = checked_realpath
+                configuration = without_a_request(config.read_text)
+                assert configuration.startswith('{"services"'), configuration
+                # her writes, also through a link inside her folder, and the delete of a tree whose
+                # folders and files carry the names of Maestro's own
+                (alice / "own-link").symlink_to(alice / "other.txt")
+                with open(alice / "own-link", "w") as stream:
+                    stream.write("rewritten")
+                with open(alice / "own-link", "a") as stream:
+                    stream.write(" and added")
+                assert (alice / "other.txt").read_text() == "rewritten and added"
+                descriptor = os.open(str(alice / "created.txt"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
+                os.write(descriptor, b"created")
+                os.close(descriptor)
+                assert (alice / "created.txt").read_bytes() == b"created"
+                with open(alice / "created.txt", "w") as stream:
+                    stream.write("new")
+                assert (alice / "created.txt").read_text() == "new"
+                for parts in (("tree", "uploads", "a.png"), ("tree", "settings", "agent-access", "b"),
+                              ("tree", "wgp_config.json")):
+                    (alice.joinpath(*parts[:-1])).mkdir(parents=True, exist_ok=True)
+                    alice.joinpath(*parts).write_bytes(b"of alice")
+                shutil.rmtree(alice / "tree")
+                assert not (alice / "tree").exists()
+                (alice / "uploads").mkdir()
+                (alice / "uploads" / "wgp_config.json").write_text("{}")
+                # bare names relative to a folder descriptor, as shutil.rmtree removes them
+                for folder, name, remove in ((alice / "uploads", "wgp_config.json", os.remove),
+                                             (alice, "uploads", os.rmdir)):
+                    descriptor = os.open(str(folder), os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        remove(name, dir_fd=descriptor)
+                    finally:
+                        os.close(descriptor)
+                assert not (alice / "uploads").exists()
+        finally:
+            os.chdir(cwd)
+        assert (app / "settings" / "studio_queue" / "job-of-alice.json").read_text() == "{}"
+        assert not (app / ".wgp_config.json.tmp").exists()
+        assert not any((app / name).exists() for name in ("notes.txt", "own-folder", "copy.txt", "services/notes.txt"))
+        assert (app / "launch.py").is_file() and (alice / "launch-copy.py").is_file()
+        assert (models / "wan" / "model.safetensors").read_bytes() == b"weights of the deployment"
+        assert journal.read_bytes() == b"the jobs of every user"
+
+
+@check("homes_a_path_a_request_names_outside_the_folder_refuses_the_request")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice, bob = folders["alice"], folders["bob"]
+        root = Path(os.path.realpath(directory))
+        queue, models = root / "queue", root / "models"
+        app = queue / "app"
+        (app / "settings" / "agent-access").mkdir(parents=True)
+        (models / "wan").mkdir(parents=True)
+        (models / "wan" / "model.safetensors").write_bytes(b"weights of the deployment")
+        (app / "ckpts").symlink_to(models)
+        (queue / "outputs").mkdir()
+        (queue / "outputs" / "earlier.png").write_bytes(b"of work without a user")
+        (app / "outputs").symlink_to(queue / "outputs")
+        (app / "uploads" / "characters").mkdir(parents=True)
+        (app / "uploads" / "x.png").write_bytes(b"uploaded without a user")
+        (app / "uploads" / "characters" / "c.png").write_bytes(b"a character every user reads")
+        (app / "to-bob").symlink_to(bob)
+        (app / "wgp_config.json").write_text("{}")
+        (bob / "clip.mp4").write_bytes(b"of bob")
+        (alice / "clip.mp4").write_bytes(b"of alice")
+        (alice / "to-bob.mp4").symlink_to(bob / "clip.mp4")
+        (alice / "to-app").symlink_to(app)
+        secret = root / "llm_key"
+        secret.write_text("key-of-the-deployment")
+        os.environ["MAESTRO_LLM_REMOTE_API_KEY_FILE"] = str(secret)
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24", MAESTRO_QUEUE_DIR=str(queue)))
+        try:
+            maestro_users.install_hooks(settings, str(app))
+        finally:
+            del os.environ["MAESTRO_LLM_REMOTE_API_KEY_FILE"]
+
+        def refusal(path, named=True):
+            return maestro_users.path_refusal(frozenset({path}), str(alice), settings,
+                                              frozenset({path}) if named else frozenset())
+
+        for path, where in ((str(bob / "clip.mp4"), "in the folder of another user"),
+                            ("..", "holds .."),
+                            # native code opens a relative path of the query or the body in the app directory
+                            ("outputs/earlier.png", "in the queue directory"),
+                            ("uploads/x.png", "in the queue directory"),
+                            ("to-bob/clip.mp4", "in the folder of another user"),
+                            (os.path.relpath(bob / "clip.mp4", alice), "holds .."),
+                            ("x/../../../../bob/ai/maestro/clip.mp4", "holds .."),
+                            (str(alice / "to-bob.mp4"), "in the folder of another user"),
+                            (str(homes), "in the folder of another user"),
+                            (str(app / "wgp_config.json"), "in the queue directory"),
+                            (str(alice / "to-app" / "wgp_config.json"), "in the queue directory"),
+                            (str(queue / "outputs" / "earlier.png"), "in the queue directory"),
+                            ("./wgp_config.json", "in the files Maestro keeps for every user"),
+                            ("settings/agent-access/agent-access-journal.sqlite3", "in the files Maestro keeps"),
+                            ("settings/performance_tuning.sqlite3", "in the files Maestro keeps"),
+                            ("settings/wan_settings.json", "in the files Maestro keeps"),
+                            ("/proc/self/fd/0", "in /proc, /dev or /sys"),
+                            ("file:clip.mp4", "opens the protocol file"),
+                            # FFmpeg opens the nested forms with hls and crypto
+                            ("hls+file:clip.m3u8", "opens the protocol hls+file"),
+                            ("crypto+file:" + str(bob / "clip.mp4"), "opens the protocol crypto+file"),
+                            # a data: URL other than base64 content, which FFmpeg may read as an HLS list
+                            ("data:,clip", "opens the protocol data"),
+                            ("data:application/vnd.apple.mpegurl,#EXTM3U\n" + str(bob / "clip.mp4"),
+                             "opens the protocol data"),
+                            ("data:image/png;base64,not base64!", "opens the protocol data"),
+                            (str(queue / "logs" / "llm" / "llama-server.log"), "in the queue directory"),
+                            (str(secret), "in a key or the environment"),
+                            ("/proc/self/environ", "in /proc, /dev or /sys")):
+            reason = refusal(path)
+            assert reason is not None and where in reason and "outside your Maestro folder" in reason, (path, reason)
+        # a path inside a text, as in a title an editor project hands FFmpeg's filter graph
+        for text, path in ((f"x';movie={bob / 'clip.mp4'}[b];[b]nullsink;[t]drawtext=text='y", str(bob / "clip.mp4")),
+                           ("a title with /proc/self/fd/3 in it", "/proc/self/fd/3"),
+                           (f"Style: noir {queue / 'outputs' / 'earlier.png'}", str(queue / "outputs" / "earlier.png"))):
+            reason = refusal(text)
+            assert reason is not None and f"holds the path {path}," in reason, (text, reason)
+        # a text longer than any path the kernel opens costs no look at the file system, its paths still count
+        started = time.monotonic()
+        assert refusal("a/" * 500_000) is None
+        assert time.monotonic() - started < 5, time.monotonic() - started
+        assert "holds the path" in refusal("a/" * 500_000 + " " + str(bob / "clip.mp4"))
+        many = frozenset(f"{index}/" + "a/" * 99 for index in range(1_001))
+        reason = maestro_users.path_refusal(many, str(alice), settings, many)
+        assert reason is not None and "folders together" in reason, reason
+        # her own files, as absolute and as relative paths, a model every user reads, also through ckpts in the
+        # queue directory, a character and a saved recipe every user reads, a file of the machine, which the audit
+        # hook refuses once the request runs, a text, an image as a data: URL and a link in capitals
+        for path in (str(alice / "clip.mp4"), "clip/sub.mp4", str(app / "ckpts" / "wan" / "model.safetensors"),
+                     str(models / "wan" / "model.safetensors"), "ckpts/wan/model.safetensors",
+                     "uploads/characters/c.png", "recipes_user/r.json", "/etc/hostname", "a cat / a dog",
+                     "data:image/png;base64,iVBORw0KGgo=", "HTTPS://example.com/clip.mp4",
+                     f"a title with {alice / 'clip.mp4'} in it"):
+            assert refusal(path) is None, (path, refusal(path))
+        # the end of a URL path such as /api/v1/outputs/<name>, which the routes join to the user's folder
+        for path in ("outputs/earlier.png", "uploads/x.png"):
+            assert refusal(path, named=False) is None, (path, refusal(path, named=False))
+
+
+@check("homes_settings_files_are_for_maestro_and_the_groups_only")
+def _():
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "settings" / "wgp_config.json"
+        # the umask of the launcher with MAESTRO_HOMES
+        previous = os.umask(0o007)
+        try:
+            maestro_users.write_private_json(str(path), {"services": {"openai_api_key": "key"}})
+        finally:
+            os.umask(previous)
+        # the group bits are the mask of the ACL of a home, so its group entries keep read and write
+        assert path.stat().st_mode & 0o777 == 0o660, oct(path.stat().st_mode)
+        assert json.loads(path.read_text()) == {"services": {"openai_api_key": "key"}}
+
+
+@check("homes_checkpoint_guides_belong_to_their_user")
+def _():
+    import ast
+    import types
+
+    import maestro_users
+    from services.enhance_guides import get_enhance_guide
+
+    source = (APP / "launch.py").read_text(encoding="utf-8")
+    writer = next(node for node in ast.parse(source).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_write_inline_checkpoint_guide")
+    namespace = {"os": os, "json": json}
+    exec(compile(ast.get_source_segment(source, writer), "launch.py", "exec"), namespace)
+    with tempfile.TemporaryDirectory() as directory:
+        homes, _folders = homes_tree(directory, "alice", "bob")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        users = {user: maestro_users.folders(settings, user) for user in ("alice", "bob")}
+        finetune = Path(directory) / "finetunes" / "ckpt.json"
+        finetune.parent.mkdir()
+        finetune.write_text(json.dumps({"model": {"name": "ckpt", "enhance_guide_text": "the guide of the deployment"}}))
+        shared = finetune.read_bytes()
+        wgp = types.ModuleType("wgp")
+        wgp.get_model_def = lambda model_type: json.loads(finetune.read_text())["model"] if model_type == "ckpt" else None
+
+        # wgp's prompt enhancer of a Studio job, with the definition of wgp's own get_model_def
+        def process_prompt_enhancer(model_def, prompt_enhancer, original_prompts, *args, model_type="", **kwargs):
+            return get_enhance_guide(model_type, "video", model_def=model_def)
+
+        wgp.process_prompt_enhancer = process_prompt_enhancer
+
+        def enhance_job():
+            return wgp.process_prompt_enhancer(wgp.__dict__["get_model_def"]("ckpt"), "T", ["a cat"], None, None,
+                                               False, False, 1, resolution="16x16", model_type="ckpt")
+
+        wgp.__class__ = maestro_users.UserWgp
+        maestro_users.bind_checkpoint_guides(namespace)
+        maestro_users.bind_prompt_enhancer(wgp)
+        previous = sys.modules.get("wgp")
+        sys.modules["wgp"] = wgp
+
+        def as_user(user, function, *args):
+            home, state, _reason = users[user]
+            tokens = maestro_users.enter(user, home, state)
+            try:
+                return function(*args)
+            finally:
+                maestro_users.leave(tokens)
+
+        try:
+            # alice's guide goes into her folder, the finetune definition every user reads stays as it was
+            assert as_user("alice", namespace["_write_inline_checkpoint_guide"], str(finetune), "alice's guide") is True
+            assert finetune.read_bytes() == shared, finetune.read_text()
+            stored = Path(users["alice"][1]) / "settings" / "checkpoint_guides" / "ckpt.json"
+            assert json.loads(stored.read_text()) == {"enhance_guide_text": "alice's guide"}
+            assert stored.stat().st_mode & 0o007 == 0, oct(stored.stat().st_mode)
+            # her prompt enhancement uses her guide, bob's and work without a user the guide of the deployment
+            assert as_user("alice", wgp.get_model_def, "ckpt")["enhance_guide_text"] == "alice's guide"
+            guide = as_user("alice", get_enhance_guide, "ckpt", "video")
+            assert "alice's guide" in guide and "the guide of the deployment" not in guide, guide
+            for guide in (as_user("bob", get_enhance_guide, "ckpt", "video"), get_enhance_guide("ckpt", "video")):
+                assert "the guide of the deployment" in guide and "alice's guide" not in guide, guide
+            # the prompt enhancer of her Studio job as well
+            guide = as_user("alice", enhance_job)
+            assert "alice's guide" in guide and "the guide of the deployment" not in guide, guide
+            for guide in (as_user("bob", enhance_job), enhance_job()):
+                assert "the guide of the deployment" in guide and "alice's guide" not in guide, guide
+            assert json.loads(finetune.read_text())["model"]["enhance_guide_text"] == "the guide of the deployment"
+            assert as_user("bob", wgp.get_model_def, "unknown") is None
+            # a link bob puts in place of his guide, or of its folder, is not followed
+            guides = Path(users["bob"][1]) / "settings" / "checkpoint_guides"
+            guides.mkdir(parents=True)
+            (guides / "ckpt.json").symlink_to(stored)
+            assert as_user("bob", wgp.get_model_def, "ckpt")["enhance_guide_text"] == "the guide of the deployment"
+            (guides / "ckpt.json").unlink()
+            guides.rmdir()
+            guides.symlink_to(stored.parent)
+            assert as_user("bob", wgp.get_model_def, "ckpt")["enhance_guide_text"] == "the guide of the deployment"
+            assert as_user("bob", enhance_job).count("alice's guide") == 0
+            assert maestro_users.checkpoint_guide_file(users["bob"][1], "../alice") is None
+        finally:
+            if previous is None:
+                del sys.modules["wgp"]
+            else:
+                sys.modules["wgp"] = previous
+
+
+@check("homes_a_clip_session_of_the_editor_answers_its_user_only")
+def _():
+    import asyncio
+    import time
+    import types
+
+    import maestro_users
+    from fastapi import FastAPI, HTTPException
+    from services import web_media_import as clips
+    from services.web_media_routes import create_web_media_router
+
+    saved = {name: getattr(clips.WebClipLibrary, name) for name in ("_remember", "get", "release")}
+    with tempfile.TemporaryDirectory() as directory:
+        _homes, folders = homes_tree(directory, "alice", "bob")
+        library = clips.WebClipLibrary(Path(directory) / "tools")
+        api = FastAPI()
+        api.include_router(create_web_media_router(lambda: directory, library=library))
+        try:
+            maestro_users.bind_web_clips(clips, api)
+            endpoints = {(method, route.path): route.endpoint for route in api.router.routes
+                         for method in getattr(route, "methods", ())}
+            preview = endpoints[("GET", f"{clips.ROUTE}/{{preview_id}}/preview")]
+            release = endpoints[("DELETE", f"{clips.ROUTE}/{{preview_id}}")]
+            session = types.SimpleNamespace(id="clip-of-alice", expires=time.monotonic() + 60, touch=lambda: None,
+                                            preview=None, audio_preview=None)
+            with as_user("alice", folders["alice"]):
+                library._remember(session)
+                assert library.get("clip-of-alice") is session
+            # bob's sessions up to and over upstream's limit close his own oldest, never alice's
+            with as_user("bob", folders["bob"]):
+                for index in range(clips.SESSION_LIMIT + 1):
+                    library._remember(types.SimpleNamespace(id=f"clip-of-bob-{index}", expires=time.monotonic() + 60,
+                                                            touch=lambda: None, preview=None, audio_preview=None))
+            assert "clip-of-alice" in library.sessions and "clip-of-bob-0" not in library.sessions
+            assert sum(key.startswith("clip-of-bob-") for key in library.sessions) == clips.SESSION_LIMIT
+            # bob and work without a user find no such session: the preview and the delete answer 404
+            for user in ("bob", None):
+                with (as_user(user, folders[user]) if user else contextlib.nullcontext()):
+                    for name, call in (("get", lambda: library.get("clip-of-alice")),
+                                       ("release", lambda: library.release("clip-of-alice"))):
+                        try:
+                            call()
+                        except clips.WebClipExpired:
+                            pass
+                        else:
+                            raise AssertionError(f"{user} reached alice's clip session with {name}")
+                    for name, call in (("the preview", lambda: asyncio.run(preview("clip-of-alice", None, None))),
+                                       ("the delete", lambda: release("clip-of-alice"))):
+                        try:
+                            call()
+                        except HTTPException as error:
+                            assert error.status_code == 404, (user, name, error)
+                        else:
+                            raise AssertionError(f"{user} reached alice's clip session with {name}")
+            assert library.sessions.get("clip-of-alice") is session
+            # alice closes her own
+            with as_user("alice", folders["alice"]):
+                assert release("clip-of-alice").status_code == 204
+            assert "clip-of-alice" not in library.sessions
+        finally:
+            for name, method in saved.items():
+                setattr(clips.WebClipLibrary, name, method)
+
+
+@check("homes_a_title_of_the_editor_is_drawn_as_written")
+def _():
+    import maestro_users
+    from services import editor_projects
+
+    # the font option of upstream's editor export, which names the font of the image
+    font = editor_projects._drawtext_font_option()
+    assert font, "the image has no font for the titles of the editor"
+    titles = ("It's: a [test]; with, commas \\ and\nnew line = 100% done %{pts}",
+              "x';movie=clip.mp4[b];[b]nullsink;[t]drawtext=text='y", "  blanks at both ends  ", "\nfirst a line break",
+              "back\\\\slash\\", "'", "''", ":", "\\'", "a'\\''b", "= , ; [ ]")
+
+    def frame(graph, debug=False):
+        result = subprocess.run(["ffmpeg", "-hide_banner", "-v", "debug" if debug else "error", "-f", "lavfi", "-i",
+                                 "color=c=black:s=160x90:d=0.1", "-filter_complex", graph, "-map", "[out]",
+                                 "-frames:v", "1", "-f", "framemd5", "-"], capture_output=True, text=True)
+        assert result.returncode == 0, (graph, result.stderr[-500:])
+        return [line for line in result.stdout.splitlines() if not line.startswith("#")], result.stderr
+
+    with tempfile.TemporaryDirectory() as directory:
+        for title in titles:
+            # the same title from a file without expansion, which drawtext draws as it stands
+            textfile = Path(directory) / "title.txt"
+            textfile.write_text(title, encoding="utf-8")
+            drawn, log = frame(f"[0:v]drawtext=text='{maestro_users.drawtext_text(title)}'{font}:fontsize=10:"
+                               "fontcolor=white[out]", debug=True)
+            expected, _ = frame(f"[0:v]drawtext=textfile={textfile}:expansion=none{font}:fontsize=10:fontcolor=white[out]")
+            assert drawn and drawn == expected, (title, drawn, expected)
+            # one filter of the graph, the drawtext, and none the title adds
+            filters = re.findall(r"\[Parsed_([a-z_]+?)_\d+ @ ", log)
+            assert set(filters) == {"color", "drawtext"}, (title, sorted(set(filters)))
+    # upstream's escape lets the title end the quotes: FFmpeg refuses the graph
+    upstream = subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x90:d=0.1",
+                               "-filter_complex", f"[0:v]drawtext=text='{editor_projects._escape_drawtext(titles[0])}'{font}[out]",
+                               "-map", "[out]", "-frames:v", "1", "-f", "null", "-"], capture_output=True, text=True)
+    assert upstream.returncode != 0, "upstream's escape of a title passed FFmpeg"
+
+
+@check("homes_the_still_of_a_video_character_is_made_for_every_user")
+def _():
+    import maestro_users
+    from services import character_library
+
+    original = character_library._character_thumbnail
+    previous = os.getcwd()
+    # outside the temporary folder, which every program of a user changes
+    with tempfile.TemporaryDirectory(dir="/state") as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        queue = Path(os.path.realpath(directory)) / "queue"
+        app = queue / "app"
+        character = "0123456789abcdef"
+        library = app / "uploads" / "characters"
+        (library / character).mkdir(parents=True)
+        # alice's video character, without a still, as the library keeps it for every user
+        run("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.5",
+            "-pix_fmt", "yuv420p", str(library / character / "visual.mp4"))
+        (library / "index.json").write_text(json.dumps({"version": 1, "characters": [
+            {"id": character, "name": "alice's character", "visual": {"storage_name": "visual.mp4"}}]}))
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR=str(queue), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        maestro_users.install_hooks(settings, str(app))
+        os.chdir(app)
+        try:
+            still = library / character / "thumbnail.jpg"
+            # bob reads the video of the character, through the folder upstream creates where it is missing
+            with as_user("bob", folders["bob"]):
+                assert character_library.get_character_media(character, "visual") == library / character / "visual.mp4"
+            # upstream's still, made in bob's request, fails: his ffmpeg only reads the library, and the audit hook
+            # refuses the delete of its temporary file there
+            with as_user("bob", folders["bob"]):
+                try:
+                    made = original(character)
+                except maestro_users.AccessRefused:
+                    made = None
+                assert made is None, made
+            assert not still.exists() and not list((library / character).glob("thumbnail-*"))
+            maestro_users.bind_character_thumbnails(character_library)
+            with as_user("bob", folders["bob"]):
+                assert character_library.get_character_media(character, "thumbnail") == still
+            assert still.read_bytes()[:2] == b"\xff\xd8", "the still is no JPEG"
+            # his program still only reads the library
+            with as_user("bob", folders["bob"]):
+                written = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                                          "color=c=blue:s=64x64:d=0.1", "-frames:v", "1",
+                                          str(library / character / "planted.jpg")], capture_output=True, text=True)
+            assert written.returncode != 0 and not (library / character / "planted.jpg").exists(), written.stderr
+        finally:
+            os.chdir(previous)
+            character_library._character_thumbnail = original
+
+
+@check("homes_sam_opens_videos_of_the_own_folder_only")
+def _():
+    import inspect
+    import types
+
+    import maestro_users
+    from services import inpaint_service
+
+    # upstream's segmentation, which launch.py calls with video_path
+    for name in ("segment_video", "segment_image_preview"):
+        assert "video_path" in inspect.signature(getattr(inpaint_service, name)).parameters, name
+    with tempfile.TemporaryDirectory() as directory:
+        _homes, folders = homes_tree(directory, "alice", "bob")
+        (folders["alice"] / "clip.mp4").write_bytes(b"alice")
+        (folders["bob"] / "clip.mp4").write_bytes(b"bob")
+        (folders["alice"] / "to-bob.mp4").symlink_to(folders["bob"] / "clip.mp4")
+        sent = []
+        sam = types.SimpleNamespace(segment_video=lambda video_path, text, **kwargs: sent.append(video_path) or {},
+                                    segment_image_preview=lambda video_path, text, **kwargs: sent.append(video_path) or {})
+        maestro_users.bind_sam(sam)
+        with as_user("alice", folders["alice"]):
+            for segment in (sam.segment_video, sam.segment_image_preview):
+                for video in (str(folders["bob"] / "clip.mp4"), str(folders["alice"] / "to-bob.mp4"), "/etc/hostname"):
+                    for call in (lambda: segment(video_path=video, text="a cat"), lambda: segment(video, "a cat")):
+                        try:
+                            call()
+                        except maestro_users.AccessRefused as error:
+                            assert "which SAM would open" in str(error), error
+                        else:
+                            raise AssertionError(f"SAM was sent {video}")
+                segment(video_path=str(folders["alice"] / "clip.mp4"), text="a cat")
+                segment(str(folders["alice"] / "clip.mp4"), "a cat")
+        assert sent == [str(folders["alice"] / "clip.mp4")] * 4, sent
+        # without a user, as the deployment works, SAM is sent any video
+        sam.segment_video(video_path="/etc/hostname", text="a cat")
+        assert sent[-1] == "/etc/hostname"
+
+
+@check("homes_threads_and_pools_run_as_their_user")
+def _():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import maestro_users
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        namespace = {"maestro_users": maestro_users, "seen": []}
+        exec("def work():\n    seen.append(maestro_users.current_user.get())\n", namespace)
+        maestro_users.install_hooks(settings, directory, [namespace])
+        seen = namespace["seen"]
+
+        def outside():
+            seen.append(maestro_users.current_user.get())
+
+        def started(target):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with as_user("alice", folders["alice"]):
+                started(namespace["work"])
+                # a thread of other code, such as the engine's long-lived workers, keeps no user
+                started(outside)
+                pool.submit(outside).result()
+            # the pool's thread serves the next task without alice
+            pool.submit(outside).result()
+            started(namespace["work"])
+        assert seen == ["alice", None, "alice", None, None], seen
+
+
+@check("homes_director_runs_each_pipeline_and_queue_as_its_user")
+def _():
+    import threading
+    import types
+
+    import maestro_users
+    import services.director_draft_final as draft_final
+    import services.director_pipeline as director
+
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice, bob = folders["alice"], folders["bob"]
+        (bob / "secret.png").write_bytes(b"bob")
+        (alice / "own.png").write_bytes(b"alice")
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        maestro_users.install_hooks(settings, directory, [vars(director)])
+        wgp = types.ModuleType("wgp")
+        wgp.server_config = maestro_users.UserConfig({"save_path": str(homes / "queue-outputs")})
+        namespace = fake_launch(wgp, {"pipeline-of-alice": "user:alice"})
+        wgp.__maestro_workspace_dir__ = lambda: namespace["_workspace_dir"]()
+        wgp.__class__ = maestro_users.UserWgp
+        # bob's last job left wgp's folder in his Maestro folder
+        wgp.save_path = str(bob)
+        saved = {name: getattr(director, name) for name in (
+            "_run_pipeline", "_run_director_queue", "start_director_queue", "_resolve_director_asset_path", "_wgp",
+            "_director_queue_worker", "_director_queue_state", "_director_queue_base", "_load_director_queue_locked",
+            "_validate_director_models", "_create_director_video_execution_profile")}
+        saved_final, saved_child = draft_final._render_final_worker, draft_final._make_final_child
+        saved_launch = sys.modules.pop("launch", None)
+        release, alice_renders = threading.Event(), threading.Event()
+        seen = {}
+
+        def rendering(pid, resume=False):
+            # the rendering, which needs a GPU: what start_pipeline and the worker chose before it
+            from launch import _workspace_dir
+
+            user = maestro_users.current_user.get()
+            with director._pipeline_lock:
+                out_dir = (director._pipelines.get(pid) or {}).get("out_dir")
+            seen[pid] = (user, director._wgp.save_path, _workspace_dir(), out_dir)
+            if user == "alice" and pid != "pipeline-of-alice":
+                alice_renders.set()
+                release.wait(30)
+            with director._pipeline_lock:
+                if pid in director._pipelines:
+                    director._pipelines[pid]["status"] = "completed"
+                director._pipeline_threads.pop(pid, None)
+
+        # in the place of upstream's _run_pipeline, whose module a thread of a user's work starts in
+        rendering.__wrapped__ = saved["_run_pipeline"]
+
+        def final(child_id, base_out_dir):
+            seen[child_id] = maestro_users.current_user.get()
+
+        final.__wrapped__ = saved_final
+
+        def entries(base):
+            with director._director_queue_lock:
+                return {entry["id"]: entry["status"] for entry in director._load_director_queue_locked(base)["entries"]}
+
+        try:
+            director._run_pipeline, director._wgp = rendering, wgp
+            draft_final._render_final_worker = final
+            # the Final upstream validates and registers from the saved project, which needs rendered clips
+            draft_final._make_final_child = lambda out_dir, pipeline_id, preset: (f"child-of-{pipeline_id}", preset)
+            # the checks of the models and of the GPU's memory, which need the engine
+            director._validate_director_models = lambda *args, **kwargs: None
+            director._create_director_video_execution_profile = lambda *args, **kwargs: {}
+            maestro_users.bind_launch(namespace, wgp.server_config)
+            maestro_users.bind_director(director, namespace, draft_final)
+            maestro_users.publish_launch(namespace)
+            # a pipeline worker started without a user, as at a restart, renders as the owner of the pipeline
+            director._start_pipeline_worker("pipeline-of-alice")
+            deadline = time.time() + 30
+            while "pipeline-of-alice" not in seen and time.time() < deadline:
+                time.sleep(0.1)
+            assert seen["pipeline-of-alice"] == ("alice", str(alice), str(alice), None), seen
+            # each user's Director queue runs upstream's loop and start_pipeline as its user, in his folder,
+            # and bob's queue neither pauses nor takes over alice's while her project renders
+            for user in ("alice", "bob"):
+                with as_user(user, folders[user]):
+                    with director._director_queue_lock:
+                        director._load_director_queue_locked(str(folders[user]))["entries"].append(
+                            {"id": f"entry-of-{user}", "status": "held", "params": {"scene_description": user}})
+                    assert director.start_director_queue(str(folders[user]))["running"] is True
+                if user == "alice":
+                    assert alice_renders.wait(30), f"alice's queue started no project: {entries(str(alice))}"
+            time.sleep(2.5)
+            assert entries(str(alice)) == {"entry-of-alice": "running"}, entries(str(alice))
+            release.set()
+            deadline = time.time() + 60
+            while time.time() < deadline and (entries(str(alice)), entries(str(bob))) != (
+                    {"entry-of-alice": "completed"}, {"entry-of-bob": "completed"}):
+                time.sleep(0.2)
+            assert entries(str(alice)) == {"entry-of-alice": "completed"}, entries(str(alice))
+            assert entries(str(bob)) == {"entry-of-bob": "completed"}, entries(str(bob))
+            for user in ("alice", "bob"):
+                folder = str(folders[user])
+                runs = [value for pid, value in seen.items() if pid != "pipeline-of-alice" and isinstance(value, tuple)
+                        and value[0] == user]
+                assert runs == [(user, folder, folder, folder)], (user, seen)
+                assert list(folders[user].glob("_director_pipeline_*.json")), f"no project file in {user}'s folder"
+            # a Final of alice's pipeline is hers: it runs as alice and is recorded as hers
+            with director._pipeline_lock:
+                director._pipelines["final-of-alice"] = {"_director_source_pipeline_id": "pipeline-of-alice"}
+            draft_final._render_final_worker("final-of-alice", str(alice))
+            assert seen["final-of-alice"] == "alice", seen
+            assert namespace["_agent_access_backend"].resource_owner("pipeline", "final-of-alice") == {
+                "principal_id": "user:alice"}
+            # and it is recorded as hers before the route answers
+            with as_user("alice", alice):
+                created = draft_final.finalize_pipeline(str(alice), "pipeline-of-alice", "720p")
+            assert created["pipeline_id"] == "child-of-pipeline-of-alice", created
+            assert namespace["_agent_access_backend"].resource_owner("pipeline", "child-of-pipeline-of-alice") == {
+                "principal_id": "user:alice"}
+            # an asset of the Director comes from the user's own folder only
+            with as_user("alice", alice):
+                assert director._resolve_director_asset_path(str(alice / "own.png"), str(alice)) == str(alice / "own.png")
+                assert director._resolve_director_asset_path(str(bob / "secret.png"), str(alice)) is None
+        finally:
+            release.set()
+            for name, value in saved.items():
+                setattr(director, name, value)
+            draft_final._render_final_worker, draft_final._make_final_child = saved_final, saved_child
+            with director._pipeline_lock:
+                for pid in list(seen):
+                    director._pipelines.pop(pid, None)
+                    director._pipeline_threads.pop(pid, None)
+            sys.modules.pop("launch", None)
+            if saved_launch is not None:
+                sys.modules["launch"] = saved_launch
+
+
+@check("homes_launcher_refuses_output_folders_in_maestro_config")
+def _():
+    import maestro_serve
+
+    assert maestro_serve.homes_override({"video_profile": 4}) == {
+        "video_profile": 4, "save_path": "outputs", "image_save_path": "outputs", "audio_save_path": "outputs"}
+    for setting in maestro_serve.OUTPUT_SETTINGS:
+        try:
+            maestro_serve.homes_override({setting: "/output"})
+        except maestro_serve.ConfigurationError as error:
+            assert "MAESTRO_CONFIG" in str(error) and setting in str(error), error
+        else:
+            raise AssertionError(f"MAESTRO_CONFIG with {setting} was accepted with per-user homes")
+    saved = os.environ.get("MAESTRO_HOMES")
+    os.environ["MAESTRO_HOMES"] = "relative"
+    try:
+        maestro_serve.homes_settings()
+    except maestro_serve.ConfigurationError as error:
+        assert "MAESTRO_HOMES" in str(error), error
+    else:
+        raise AssertionError("a relative MAESTRO_HOMES was accepted")
+    finally:
+        if saved is None:
+            os.environ.pop("MAESTRO_HOMES")
+        else:
+            os.environ["MAESTRO_HOMES"] = saved
+
+
+# Runs maestro_serve.main() in its own process with the engine, the server and,
+# for the legacy mode, the steps of the start replaced by recorders; prints what
+# it saw as JSON. argv: legacy | homes
+MAIN_PROBE = r'''
+import json, os, runpy, sys, types
+sys.path.insert(0, "/opt/maestro/src/app")
+# main() takes the source off sys.path; the legacy probe's app directory is empty
+import maestro_off_loop, maestro_serve, uvicorn
+
+mode = sys.argv[1]
+calls = []
+api = types.SimpleNamespace(name="api")
+namespace = {"api": api, "install_quiet_access_filter": lambda: calls.append(["quiet"])}
+runpy.run_path = lambda path, run_name=None: calls.append(["run_path", os.path.basename(path), run_name]) or namespace
+if mode == "homes":
+    import maestro_users
+
+    # the binding itself is checked on its own; here: called once, with what runpy returned
+    maestro_users.install = lambda launch, settings: calls.append(
+        ["install", launch is namespace, settings.queue_dir, os.getcwd()])
+served = []
+uvicorn.run = lambda app, host, port: served.append(app)
+if mode == "legacy":
+    app_dir = sys.argv[2]
+    def recorder(name, result=None):
+        def record(*args, **kwargs):
+            calls.append([name, [str(arg) for arg in args], sorted(kwargs)])
+            return result
+        return record
+    maestro_serve.prepare_state = recorder("prepare_state", maestro_serve.Path(app_dir))
+    maestro_serve.ensure_machine_id = recorder("ensure_machine_id")
+    maestro_serve.link_directories = recorder("link_directories")
+    maestro_serve.write_configuration = recorder("write_configuration")
+maestro_serve.main()
+umask = os.umask(0)
+outer = served[0]
+inner = outer.app
+print(json.dumps({
+    "calls": calls, "umask": umask, "outer": type(outer).__name__, "inner": type(inner).__name__,
+    "inner_is_api": inner is api, "scoped_is_api": getattr(inner, "app", None) is api, "cwd": os.getcwd(),
+}))
+'''
+
+
+def run_main_probe(mode, environment, *arguments):
+    result = subprocess.run([sys.executable, "-c", MAIN_PROBE, mode, *arguments], capture_output=True, text=True,
+                            env=environment)
+    assert result.returncode == 0, f"main() of the {mode} mode exited {result.returncode}: {result.stderr[-1500:]}"
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def directory_state(path):
+    return sorted((entry.name, entry.stat(follow_symlinks=False).st_mtime_ns) for entry in os.scandir(path))
+
+
+@check("launcher_without_homes_is_unchanged")
+def _():
+    with tempfile.TemporaryDirectory() as directory:
+        seen = run_main_probe("legacy", homes_environment(), directory)
+    assert seen["calls"] == [
+        ["prepare_state", [], []],
+        ["ensure_machine_id", [directory], []],
+        ["link_directories", [directory], []],
+        ["write_configuration", [directory, "{}", "{}"], []],
+        ["run_path", "launch.py", "maestro_launch"],
+        ["quiet"],
+    ], seen["calls"]
+    assert seen["outer"] == "ForwardedPrefix" and seen["inner_is_api"], seen
+    assert seen["umask"] == 0o022, oct(seen["umask"])
+    assert seen["cwd"] == directory, seen
+
+
+@check("launcher_with_homes_runs_from_the_queue_and_leaves_state_and_output")
+def _():
+    import maestro_serve
+
+    before = {path: directory_state(path) for path in ("/state", "/output")}
+    with tempfile.TemporaryDirectory() as directory:
+        homes, queue = Path(directory) / "homes", Path(directory) / "queue"
+        homes.mkdir()
+        (queue / "app").mkdir(parents=True)
+        # a configuration that points the outputs elsewhere, as an earlier start may have left
+        (queue / "app" / "wgp_config.json").write_text(json.dumps({"save_path": "/output", "video_profile": 4}))
+        # the Agent Access binding of an earlier container
+        runtime_file = queue / "app" / maestro_serve.AGENT_ACCESS_RUNTIME
+        runtime_file.parent.mkdir(parents=True)
+        runtime_file.write_text(json.dumps({"installation_binding": "old", "kept": 1}))
+        seen = run_main_probe("homes", homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR=str(queue), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24",
+        ))
+        assert seen["outer"] == "ForwardedPrefix" and seen["inner"] == "UserScope" and seen["scoped_is_api"], seen
+        assert seen["calls"][-2:] == [["quiet"], ["install", True, str(queue), str(queue / "app")]], seen["calls"]
+        assert seen["umask"] == 0o007, oct(seen["umask"])
+        assert seen["cwd"] == str(queue / "app"), seen
+        assert (queue / "app" / "launch.py").is_file()
+        assert os.path.realpath(queue / "app" / "outputs") == str(queue / "outputs")
+        # created after the umask: readable and writable for the group, nothing for others
+        assert (queue / "outputs").stat().st_mode & 0o777 == 0o770, oct((queue / "outputs").stat().st_mode)
+        configuration = json.loads((queue / "app" / "wgp_config.json").read_text())
+        assert configuration == {"save_path": "outputs", "image_save_path": "outputs", "audio_save_path": "outputs",
+                                 "video_profile": 4}, configuration
+        runtime = json.loads(runtime_file.read_text())
+        assert runtime == {"kept": 1}, runtime
+    assert {path: directory_state(path) for path in ("/state", "/output")} == before, "the start touched /state or /output"
+
+
+@check("homes_rely_on_upstream_names")
+def _():
+    import ast
+
+    tree = ast.parse((APP / "launch.py").read_text(encoding="utf-8"))
+    defined = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assigned = {target.id for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+                if isinstance(target, ast.Name)}
+    imported = {alias.asname or alias.name for node in tree.body if isinstance(node, ast.ImportFrom)
+                for alias in node.names}
+    needed = {"_workspace_dir", "_get_active_workspace", "_safe_join", "_resolve_gallery_media_file",
+              "_gallery_directory", "_agent_require_job_access", "_persist_server_config", "_persist_active_workspace",
+              "_load_presets", "_save_presets", "_run_generation", "_run_editor_export", "_run_held_studio_jobs",
+              "ace_music_terms", "delete_workspace", "llm_load", "generate_checkpoint_guide", "storage_duplicates",
+              "storage_reclaim", "storage_remove_linked", "_ensure_llm_loaded", "_write_inline_checkpoint_guide"}
+    assert needed <= defined, f"launch.py has no {', '.join(sorted(needed - defined))}"
+    # the homes replace the one function of Maestro that names a checkpoint guide and writes a file
+    writers = []
+    for path in (APP / "launch.py", APP / "wgp.py", *sorted((APP / "services").rglob("*.py"))):
+        text = path.read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                segment = ast.get_source_segment(text, node)
+                if "enhance_guide_text" in segment and any(
+                        write in segment for write in ("json.dump(", ".write(", "write_text(", "os.replace(", "_atomic")):
+                    writers.append((path.name, node.name))
+    assert writers == [("launch.py", "_write_inline_checkpoint_guide")], writers
+    # wgp hands its prompt enhancer the model type by name, which bind_prompt_enhancer reads
+    calls = [node for node in ast.walk(ast.parse((APP / "wgp.py").read_text(encoding="utf-8")))
+             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "process_prompt_enhancer"]
+    assert calls and all(any(keyword.arg == "model_type" for keyword in call.keywords) for call in calls), len(calls)
+    # the homes load a user's own model with _ensure_llm_loaded() before his request to the language model
+    ensure = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_ensure_llm_loaded")
+    assert len(ensure.args.defaults) == len(ensure.args.args), ast.dump(ensure.args)
+    needed = {"_agent_access_backend", "_jobs", "_app_dir", "api", "_studio_job_archive", "_MODEL_VISIBILITY_WRITE_LOCK",
+              "_active_gen_states", "_MODEL_VISIBILITY_CONFIG_KEY", "_H3_WINDOW_OVERRIDES_CONFIG_KEY",
+              "_STUDIO_PREFERENCES_CONFIG_KEY", "_maestro_settings_dir", "_web_push", "_tailscale"}
+    assert needed <= assigned, f"launch.py assigns no {', '.join(sorted(needed - assigned))}"
+    needed = {"principal_context", "snapshot_job", "release_held", "_ACE_MUSIC_TERMS_KEY", "_ACE_MUSIC_TERMS_VERSION",
+              "enhancement_settings"}
+    assert needed <= imported, f"launch.py imports no {', '.join(sorted(needed - imported))}"
+    source = (APP / "launch.py").read_text(encoding="utf-8")
+    # Load and the guide take the server from the body or from the settings, as the replacements read them
+    for name, text in (("llm_load", 'body.get("remote_url", llm_service.provider_base_url(provider, services))'),
+                       ("llm_load", "llm_service.provider_api_key(provider, services)"),
+                       ("_ensure_llm_loaded", "enhancement_settings(wgp.server_config.get(\"services\", {}))"),
+                       ("generate_checkpoint_guide", "_ensure_llm_loaded()"),
+                       ("storage_reclaim", 'body.get("path", "")'), ("storage_remove_linked", 'body.get("path", "")')):
+        node = next(node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == name)
+        assert text in ast.get_source_segment(source, node), f"{name} of launch.py no longer contains {text}"
+    persist = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_persist_active_workspace")
+    assert [argument.arg for argument in persist.args.args] == ["name", "apply_save_paths"], ast.dump(persist.args)
+    # the files of Maestro's state, and the modules that keep them
+    import maestro_users
+
+    for entry, owners in maestro_users.STATE_PATHS:
+        name = entry.rpartition("/")[2]
+        assert python_files_naming(f'"{name}"'), f"no Python file of Maestro names {name!r}"
+        for owner in owners:
+            assert (APP / owner).is_dir() if owner.endswith("/") else (APP / owner).is_file(), \
+                f"{owner}, which keeps {entry}, is missing"
+    # every module of the server that names the Agent Access folder is one of Agent Access; launch.py hands
+    # the folder to it, the launcher reads it at the start, and maestro_mcp.py runs as a process of its own
+    naming = set(python_files_naming('"agent-access"'))
+    outside = {path for path in naming if not path.startswith(str(APP / "services" / "agent_access") + "/")}
+    assert outside <= {str(APP / name) for name in ("launch.py", "maestro_serve.py", "maestro_mcp.py")}, \
+        f"{sorted(outside)} name the Agent Access folder; STATE_PATHS needs a review"
+    # Agent Access hands paths below its folder to modules of services it imports: each of them that writes
+    # files keeps the Agent Access files, or writes elsewhere for the reason given here
+    elsewhere = {
+        "services/audio_analysis.py": "writes its models below ckpts and the vocals beside the analysed audio",
+        "services/director_pipeline.py": "writes the Director's projects into the user's folder",
+        "services/editor_projects.py": "writes the editor's projects into the user's folder",
+        "services/guide_loader.py": "reads the guides of the models and writes nothing",
+        "services/remote_access.py": "Agent Access calls find_tailscale only, which looks the program up",
+        "services/studio_enhancement.py": "keeps the Studio queue, its own entry of STATE_PATHS",
+        "services/title_cards.py": "renders a title card to the destination its caller names in the user's folder",
+    }
+    owners = dict(maestro_users.STATE_PATHS)["settings/agent-access"]
+    writes = ("open(", "os.replace", ".mkdir(", "os.makedirs", "write_text", "write_bytes", "shutil.")
+    for module in sorted((APP / "services" / "agent_access").glob("*.py")):
+        for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                target = APP / (name.replace(".", "/") + ".py")
+                relative = name.replace(".", "/") + ".py"
+                if (not name.startswith("services.") or name.startswith("services.agent_access")
+                        or not target.is_file()):
+                    continue
+                if any(word in target.read_text(encoding="utf-8") for word in writes):
+                    assert relative in owners or relative in elsewhere, \
+                        f"{module.name} imports {relative}, which writes files; STATE_PATHS needs a review"
+    assert 'Path(directory) / "controller.lock"' in (APP / "services/agent_access/state.py").read_text(encoding="utf-8")
+    assert '"agent-access-journal.sqlite3"' in (APP / "services/agent_access/jobs.py").read_text(encoding="utf-8")
+    # the folders upstream builds below its app directory, which the homes move into the user's folder
+    for name in ("uploads", "outputs", "llm_drafts", "editor_operations", "editor_auto_edit", "gallery-thumbnails",
+                 "source_audio_transcripts", "characters", "character_imports"):
+        assert python_files_naming(f'"{name}"'), f"no Python file of Maestro names {name!r}"
+    from services.agent_access.backend import AgentAccessBackend
+    from services.agent_access.context import principal_context  # noqa: F401
+    from services.agent_access.jobs import SubmissionJournal
+
+    assert hasattr(AgentAccessBackend, "require_job_access") and hasattr(SubmissionJournal, "__init__")
+    for name in ("can_access_job", "resource_owner"):
+        assert hasattr(AgentAccessBackend, name), f"AgentAccessBackend has no {name}"
+    import services.director_pipeline as director
+
+    for name in ("_run_pipeline", "_run_director_queue", "start_director_queue", "_resolve_director_asset_path",
+                 "_start_pipeline_worker", "_pipeline_threads", "_director_queue_lock", "_director_queue_worker", "_wgp",
+                 "_load_director_queue_locked", "_director_queue_state", "_director_queue_base", "_pipelines",
+                 "_pipeline_lock", "_pipeline_child_jobs", "_pipeline_starting", "_pipeline_operations",
+                 "_pipeline_deleting", "_ACTIVE_PIPELINE_STATUSES"):
+        assert hasattr(director, name), f"the Director has no {name}"
+    import services.director_draft_final as draft_final
+    import services.llm_service as llm_service
+    from services.win_safe_files import safe_delete_dir  # noqa: F401
+
+    assert hasattr(draft_final, "_render_final_worker"), "the Director's Final has no _render_final_worker"
+    for name in ("provider_api_key", "provider_base_url", "_openai_compatible_server_url"):
+        assert hasattr(llm_service, name), f"llm_service has no {name}"
+    for name in ("bind_pipeline_owner",):
+        assert hasattr(AgentAccessBackend, name), f"AgentAccessBackend has no {name}"
+    assert hasattr(draft_final, "_make_final_child"), "the Director's Final has no _make_final_child"
+    # the editor escapes every title it hands drawtext with _escape_drawtext, which the homes replace
+    editor = (APP / "services" / "editor_projects.py").read_text(encoding="utf-8")
+    assert "def _escape_drawtext(" in editor and editor.count("_escape_drawtext(") >= 2, "the editor has no _escape_drawtext"
+    titles = re.findall(r"drawtext=text='\{([a-z_]+)\}'", editor)
+    assert titles and set(titles) == {"text"}, titles
+    assert "text = _escape_drawtext(" in editor, "the editor builds the text of drawtext without _escape_drawtext"
+    # the clip sessions of the editor, which the homes count per user
+    from services import web_media_import as clips
+
+    assert isinstance(clips.SESSION_LIMIT, int) and clips.SESSION_LIMIT > 0, clips.SESSION_LIMIT
+    for name in ("_remember", "_prune", "get", "release"):
+        assert hasattr(clips.WebClipLibrary, name), f"WebClipLibrary has no {name}"
+    # the relay of a web clip, whose port the homes open to the programs of its user, built by its module name
+    importer = Path(clips.__file__).read_text(encoding="utf-8")
+    assert "ThreadingHTTPServer((\"127.0.0.1\", 0), Relay)" in importer, "the web clip relay is built otherwise"
+    # the still of a video character, which the homes make without a user, reached by its name at every call
+    library = (APP / "services" / "character_library.py").read_text(encoding="utf-8")
+    assert "def _character_thumbnail(" in library and "return _character_thumbnail(character_id)" in library
+    # launch.py imports SAM's segmentation from its module at each request, so the binding of the homes applies
+    assert "from services.inpaint_service import segment_image_preview, segment_video" in source
+    # pathlib joins in _make_child before Python 3.12 and through posixpath.join from 3.12 on
+    import pathlib
+
+    assert sys.version_info >= (3, 12) or hasattr(pathlib.PurePath, "_make_child"), sys.version
+
+
+def routes_in_source(path):
+    """The routes a Python file of Maestro declares on api or on an APIRouter, as "METHOD path", "WEBSOCKET path"
+    or "MOUNT path"; a path the source does not spell out, or a route on an object this reader does not know, is
+    None."""
+    import ast
+
+    def constants(tree, deep=True):
+        found = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                found.update({target.id: node.value.value for target in node.targets if isinstance(target, ast.Name)})
+            elif deep and isinstance(node, ast.ImportFrom) and (node.module or "").startswith("services."):
+                module = APP / (node.module.replace(".", "/") + ".py")
+                if module.is_file():
+                    imported = constants(ast.parse(module.read_text(encoding="utf-8")), deep=False)
+                    found.update({alias.asname or alias.name: imported[alias.name] for alias in node.names
+                                  if alias.name in imported})
+        return found
+
+    def text(node, names):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return names.get(node.id)
+        if isinstance(node, ast.JoinedStr):
+            parts = [text(part.value if isinstance(part, ast.FormattedValue) else part, names) for part in node.values]
+            return None if None in parts else "".join(parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = text(node.left, names), text(node.right, names)
+            return None if None in (left, right) else left + right
+        return None
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = constants(tree)
+    prefixes = {"api": ""} if path.name == "launch.py" else {}
+    # an application of its own, such as the Agent Access controller, which Maestro's server does not serve
+    others = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            kind = getattr(node.value.func, "id", getattr(node.value.func, "attr", None))
+            targets = [target.id for target in node.targets if isinstance(target, ast.Name)]
+            if kind == "APIRouter":
+                prefix = next((text(keyword.value, names) for keyword in node.value.keywords
+                               if keyword.arg == "prefix"), "")
+                prefixes.update({target: prefix for target in targets})
+            elif kind == "FastAPI":
+                others.update(target for target in targets if target not in prefixes)
+    found = []
+
+    def add(kind, owner, route):
+        prefix, route = prefixes[owner], text(route, names) if route is not None else None
+        found.append((f"{kind} {prefix}{route}" if None not in (prefix, route) else None, f"{path.name}:{owner}"))
+
+    declaring = {"get", "post", "put", "delete", "patch", "head", "options", "websocket", "add_api_websocket_route",
+                 "add_websocket_route", "mount", "api_route", "add_api_route", "add_route", "include_router"}
+    # a decorator such as @api.get("/x") is a call as well
+    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        owner = getattr(getattr(call.func, "value", None), "id", None)
+        name = getattr(call.func, "attr", None)
+        if name == "mount_gradio_app" and call.args and getattr(call.args[0], "id", None) in prefixes:
+            add("MOUNT", call.args[0].id, next((keyword.value for keyword in call.keywords if keyword.arg == "path"),
+                                               call.args[2] if len(call.args) > 2 else None))
+            continue
+        route = call.args[0] if call.args else next(
+            (keyword.value for keyword in call.keywords if keyword.arg == "path"), None)
+        if owner in others or name not in declaring:
+            continue
+        if owner not in prefixes:
+            # a route declared on an object this reader does not know, unless the call is no route at all
+            spelled = text(route, names) if route is not None else None
+            if name == "include_router" or (spelled or "").startswith("/"):
+                found.append((None, f"{path.name}:{call.lineno} {owner}.{name}"))
+            continue
+        methods = next((keyword.value for keyword in call.keywords if keyword.arg == "methods"), None)
+        if name in ("get", "post", "put", "delete", "patch", "head", "options"):
+            add(name.upper(), owner, route)
+        elif name in ("websocket", "add_api_websocket_route", "add_websocket_route"):
+            add("WEBSOCKET", owner, route)
+        elif name == "mount":
+            add("MOUNT", owner, route)
+        elif name in ("api_route", "add_api_route", "add_route"):
+            for method in getattr(methods, "elts", None) or [ast.Constant("GET")]:
+                add(text(method, names) or "UNKNOWN", owner, route)
+        elif name == "include_router" and any(keyword.arg == "prefix" for keyword in call.keywords):
+            found.append((None, f"{path.name}:{owner}.include_router with a prefix"))
+    return found
+
+
+@check("homes_every_route_of_maestro_is_reviewed")
+def _():
+    import maestro_routes
+
+    found = [item for path in [APP / "launch.py", *sorted((APP / "services").rglob("*.py"))]
+             for item in routes_in_source(path)]
+    unread = sorted({where for key, where in found if key is None})
+    assert not unread, f"the path of a route cannot be read from the source: {unread}"
+    keys = {key for key, _where in found}
+    # the static interface of launch.py, the image's own routes of the patch, and the routers of services
+    assert {"MOUNT /", "MOUNT /classic", "POST /api/v1/media-flow/outpaint", "GET /api/v1/llm/write-song/options",
+            "GET /api/v1/worlds"} <= keys, sorted(keys)
+    unlisted = sorted(keys - set(maestro_routes.ROUTES))
+    assert not unlisted, (f"no review lists {unlisted}; UserScope refuses them until app/maestro_routes.py names "
+                          "each with what it reaches")
+    # FastAPI serves its documentation itself
+    gone = sorted(set(maestro_routes.ROUTES) - keys
+                  - {"GET /openapi.json", "GET /docs", "GET /docs/oauth2-redirect", "GET /redoc"})
+    assert not gone, f"app/maestro_routes.py lists {gone}, which Maestro no longer declares"
+    assert set(maestro_routes.ROUTES.values()) <= {maestro_routes.PER_USER, maestro_routes.OWNED,
+                                                   maestro_routes.SHARED_READ, maestro_routes.SHARED_WRITE,
+                                                   maestro_routes.BLOCKED_ALL_USERS,
+                                                   maestro_routes.BLOCKED_LIBRARY, maestro_routes.BLOCKED_MACHINE}
 
 
 @check("runs_unprivileged")

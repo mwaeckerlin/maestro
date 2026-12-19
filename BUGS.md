@@ -1,5 +1,11 @@
 # Bugs
 
+## B16: YuE2 with an audio prompt fails on the install of its score packages
+
+Fixed in 1.0.31, found in coder's review of 1.0.31, there since the image runs as a user. On its first job with an audio prompt (`POST /api/v1/generate`), YuE2's `models/TTS/yue2/score_dependencies.py` installs the packages of `requirements-score.txt` it does not find, mir_eval, pretty_midi, mido and importlib_resources, with `uv pip install --no-deps` into `/opt/maestro/venv`. The image copies the venv as owner 0 with mode 0755 and Maestro runs as uid 100, so the install fails with `EACCES` and the job with it. `bin/upstream-install.py yue2-score` installs them at build time from the same file and with `--no-deps`, as upstream does, so YuE2 finds them and installs nothing.
+
+Regression: `tests/runtime/check_runtime.py`, `yue2_score_packages_are_installed`.
+
 ## B15: A queued enhancement loads the enhancement model of Settings on the configured provider
 
 Known limitation, found in coder's review of 1.0.30, there since upstream's code. With `services.enhance_llm_model_id` set, upstream's interactive enhancement runs inside `enhancement_context`, whose `captured_settings` load that model on the local provider. The queued enhancement (`_apply_deferred_prompt_enhancement`) runs outside that context, so `_ensure_llm_loaded` loads the same model id on the configured provider, a remote one included, while Maestro checks the queued request's choice as one for the local provider. Without `enhance_llm_model_id` both paths use the configured provider and model.

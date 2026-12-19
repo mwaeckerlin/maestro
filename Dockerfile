@@ -50,10 +50,21 @@ RUN --mount=type=cache,id=/home/somebody/.cache/uv,target=/root/.cache/uv \
     python3 /opt/maestro/bin/upstream-install.py optional-kernels scripts/install_optional_cuda_acceleration.py
 RUN --mount=type=cache,id=/home/somebody/.cache/uv,target=/root/.cache/uv \
     python3 /opt/maestro/bin/upstream-install.py optional-kernels scripts/install_gguf_kernels.py
+# the score packages YuE2 would install into the venv, which Maestro cannot write at run time
+RUN --mount=type=cache,id=/home/somebody/.cache/uv,target=/root/.cache/uv \
+    python3 /opt/maestro/bin/upstream-install.py yue2-score
 RUN python3 /opt/maestro/bin/upstream-install.py seedvc
 # Maestro runs the component, it never updates it through git
 RUN rm -rf app/postprocessing/seedvc/.git
 RUN python3 /opt/maestro/bin/upstream-install.py foreign-libraries
+# DejaVu Sans, the font the editor's export names for its titles on Linux
+RUN apt-get update && $PKG_INSTALL fonts-dejavu-core
+# the program that starts a program of a user under his Landlock rule set
+# (per-user homes): setpriv of util-linux takes no rule set Maestro built and
+# knows no access right after truncate; linked statically, so no library path
+# of the program's environment reaches it
+COPY bin/landlock-exec.c /opt/maestro/bin/landlock-exec.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/maestro-landlock-exec /opt/maestro/bin/landlock-exec.c
 WORKDIR /opt/maestro/src/ui
 RUN --mount=type=cache,id=/home/somebody/.npm,target=/root/.npm npm ci
 # The song writer settings of the Write Song panel and of the prompt enhancement
@@ -77,18 +88,19 @@ WORKDIR /opt/maestro/src
 COPY app/maestro_serve.py app/maestro_serve.py
 # the language model calls of the API in worker threads, the song writer, the
 # prompt enhancement, the gate between generations and a change of the model,
-# and the pre-download of models without checkpoint URLs
-COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/
+# the pre-download of models without checkpoint URLs, and the per-user homes
+COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/
 RUN python3 /opt/maestro/bin/upstream-patch.py launch
 RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
 
 # The runtime closure for the final stage: the shared libraries of every
-# binary in /opt/maestro, ffmpeg for the media pipeline, git for plugin
+# binary in /opt/maestro, ffmpeg for the media pipeline with the fonts of the
+# editor's titles, the Landlock starter of the per-user homes, git for plugin
 # installation, and gcc with the C library headers, because Triton compiles
 # its CUDA launchers with the C compiler when a model runs for the first time.
 RUN python3 /opt/maestro/bin/collect-runtime.py /runtime \
       --scan /opt/maestro \
-      --files /usr/bin/ffmpeg /usr/bin/ffprobe \
+      --files /usr/bin/ffmpeg /usr/bin/ffprobe /usr/share/fonts/truetype/dejavu /usr/local/bin/maestro-landlock-exec \
               /usr/bin/git /usr/lib/git-core /usr/share/git-core \
               /usr/bin/gcc /usr/bin/cc \
               /etc/ssl/certs /usr/share/ca-certificates \
@@ -107,15 +119,29 @@ RUN install -d -m 1777 /runtime/tmp
 # start, so every new container of the installation reads the same id.
 RUN ln -s /state/machine-id /runtime/etc/machine-id
 RUN install -d /volumes/models /volumes/output /volumes/state
+# the home of the user Maestro runs as, outside /home, where the per-user homes
+# are mounted (MAESTRO_HOMES=/home)
+RUN install -d -m 0700 /maestro-home
+# the temporary folder of the compilers of Triton and torch and of the shared
+# servers, outside every folder a program of a user reads or changes
+RUN install -d -m 0700 /maestro-tmp
 
 #### the final image: no shell, no package manager ####
 FROM mwaeckerlin/ubuntu-scratch
+# HOME: the caches Maestro and its libraries keep in the home, such as
+# ~/.triton/autotune of its Triton kernels, ~/.cache and ~/.config, lie outside
+# /home, where the per-user homes are mounted. The caches of Triton and
+# Inductor hold compiled code Maestro's own process loads for every user, so
+# they lie there as well: a program of a user reads /opt and writes none of it.
 ENV CONTAINERNAME="maestro" \
+    HOME="/opt/maestro/home" \
+    RUN_HOME="/opt/maestro/home" \
     PATH="/opt/maestro/venv/bin:/usr/local/bin:/usr/bin" \
     VIRTUAL_ENV="/opt/maestro/venv" \
     MAESTRO_CONFIG="" \
     HF_HOME="/models/huggingface" \
-    TRITON_CACHE_DIR="/tmp/triton" \
+    TRITON_CACHE_DIR="/opt/maestro/home/.triton/cache" \
+    TORCHINDUCTOR_CACHE_DIR="/opt/maestro/home/.cache/torchinductor" \
     GIT_PYTHON_GIT_EXECUTABLE="/usr/bin/git" \
     PYTHONUNBUFFERED="1" \
     PYTHONUTF8="1" \
@@ -137,3 +163,5 @@ COPY --from=install --chown=0:0 /opt/maestro/python /opt/maestro/python
 COPY --from=install --chown=0:0 /opt/maestro/venv /opt/maestro/venv
 COPY --from=install --chown=0:0 /opt/maestro/src /opt/maestro/src
 COPY --from=install --chown=${RUN_USER}:${RUN_GROUP} /volumes/ /
+COPY --from=install --chown=${RUN_USER}:${RUN_GROUP} /maestro-home /opt/maestro/home
+COPY --from=install --chown=${RUN_USER}:${RUN_GROUP} /maestro-tmp /maestro-tmp

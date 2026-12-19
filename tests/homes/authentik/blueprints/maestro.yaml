@@ -1,0 +1,115 @@
+version: 1
+metadata:
+  name: maestro per-user homes test
+entries:
+  # the blueprints of Authentik that create the scope mappings and flows the
+  # provider below finds, applied first
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: System - OAuth2 Provider - Scopes
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: System - Proxy Provider - Scopes
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider authorization flow (implicit consent)
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider invalidation flow
+      required: true
+  - model: authentik_core.group
+    id: group-users
+    identifiers:
+      name: maestro-users
+  # alice and bob have a Maestro folder; mallory's folder is a link into
+  # alice's; carol has none (tests/homes/harness/setup.py)
+  - model: authentik_core.user
+    identifiers:
+      username: alice
+    attrs:
+      name: Alice
+      email: alice@example.org
+      password: !Env HOMES_USER_PASSWORD
+      groups:
+        - !KeyOf group-users
+  - model: authentik_core.user
+    identifiers:
+      username: bob
+    attrs:
+      name: Bob
+      email: bob@example.org
+      password: !Env HOMES_USER_PASSWORD
+      groups:
+        - !KeyOf group-users
+  - model: authentik_core.user
+    identifiers:
+      username: mallory
+    attrs:
+      name: Mallory
+      email: mallory@example.org
+      password: !Env HOMES_USER_PASSWORD
+      groups:
+        - !KeyOf group-users
+  - model: authentik_core.user
+    identifiers:
+      username: carol
+    attrs:
+      name: Carol
+      email: carol@example.org
+      password: !Env HOMES_USER_PASSWORD
+      groups:
+        - !KeyOf group-users
+  - model: authentik_providers_proxy.proxyprovider
+    id: provider
+    identifiers:
+      name: maestro
+    attrs:
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      mode: forward_single
+      intercept_header_auth: true
+      external_host: http://maestro:8080
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/proxy/scope-proxy]]
+  - model: authentik_core.application
+    id: application
+    identifiers:
+      slug: maestro
+    attrs:
+      name: maestro
+      provider: !KeyOf provider
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf application
+      group: !KeyOf group-users
+      order: 0
+    attrs:
+      enabled: true
+      negate: false
+      timeout: 30
+  # the proxy outpost of the stack, which tests/run-homes.sh starts with the
+  # token Authentik creates for it
+  - model: authentik_outposts.outpost
+    identifiers:
+      name: maestro-outpost
+    attrs:
+      type: proxy
+      providers:
+        - !KeyOf provider
+      config:
+        authentik_host: http://authentik:9000/
+        authentik_host_browser: http://authentik:9000/
+        authentik_host_insecure: false
+        log_level: info
+        object_naming_template: ak-outpost-%(name)s
+        refresh_interval: minutes=5

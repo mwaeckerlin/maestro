@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/maestro",
-  "version": "1.0.30",
+  "version": "1.0.31",
   "description": "Headless Docker image of the Maestro studio for image, video and music generation on NVIDIA GPUs",
   "scripts": {
     "build": "docker compose build || docker compose build || docker compose build",
@@ -10,7 +10,7 @@
     "start:dev": "docker compose up --build --force-recreate --remove-orphans",
     "stop": "docker compose down",
     "deploy": "docker compose push",
-    "test": "npm run test:contracts && npm run test:e2e",
+    "test": "npm run test:contracts && npm run test:e2e && npm run test:homes",
     "test:contracts": "npm run test:docs && npm run test:pipeline && npm run test:owned && npm run test:compose && npm run test:upstream && npm run test:image && npm run test:start",
     "test:docs": "bash tests/docs-contract.sh",
     "test:pipeline": "bash tests/pipeline-contract.sh",
@@ -22,6 +22,8 @@
     "test:e2e": "bash tests/run-e2e.sh",
     "test:e2e:image": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh",
     "test:e2e:image:songs": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_base_path.py test_song_writer.py",
-    "test:e2e:image:enhancement": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_prompt_enhancement.py"
+    "test:e2e:image:enhancement": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_prompt_enhancement.py",
+    "test:homes": "bash tests/run-homes.sh",
+    "test:homes:image": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-homes.sh"
   }
 }

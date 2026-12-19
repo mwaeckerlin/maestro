@@ -28,6 +28,12 @@ the image and does what Pinokio does:
 - A reverse proxy that strips a path prefix announces it in the header
   X-Forwarded-Prefix; ForwardedPrefix gives it to the application as ASGI
   root_path, which is what the classic Gradio interface builds its URLs from.
+- MAESTRO_HOMES switches on the per-user homes of app/maestro_users.py: every
+  request belongs to one user and writes into his own folder below
+  MAESTRO_HOMES. Then MAESTRO_QUEUE_DIR takes the place of /state, work without
+  a user writes into its outputs directory, files are created with umask 0007,
+  and /state and /output are never touched. Without MAESTRO_HOMES nothing of
+  this runs.
 
 Tailscale, which the Pinokio launcher refreshes at every start, is not started:
 the image is reached through the network it is deployed in.
@@ -74,6 +80,13 @@ WGP_ARGV = ["wgp.py", "--multiple-images"]
 # reached from outside is the port mapping of the deployment.
 HOST = "0.0.0.0"
 PORT = 42003
+# Maestro's output folders; with per-user homes they stay the outputs link of
+# the app directory, which leads into the queue directory, and each request
+# gets the folder of its user (app/maestro_users.py)
+OUTPUT_SETTINGS = ("save_path", "image_save_path", "audio_save_path")
+# the homes and the queue belong to the cluster's group shared-access, mode
+# 2770: files of the service are created readable and writable for that group
+HOMES_UMASK = 0o007
 
 
 class ConfigurationError(Exception):
@@ -378,6 +391,36 @@ def release_agent_access_binding(app_dir):
           "Maestro binds it to the current machine id", flush=True)
 
 
+def homes_override(override):
+    """MAESTRO_CONFIG with the output folders of the per-user homes.
+
+    The output folder of a request is the folder of its user; the stored one
+    is where work without a user writes, the outputs link into the queue
+    directory. MAESTRO_CONFIG cannot move it, so nothing writes into /output.
+    """
+    named = sorted(set(OUTPUT_SETTINGS) & set(override))
+    if named:
+        raise ConfigurationError(f"MAESTRO_CONFIG sets {', '.join(named)}, which MAESTRO_HOMES decides; "
+                                 "remove it from MAESTRO_CONFIG")
+    return merge(dict(override), {key: "outputs" for key in OUTPUT_SETTINGS})
+
+
+def prepare_homes(queue):
+    """Run Maestro from the queue directory, and never touch /state or /output.
+
+    Maestro reads no machine id there (the link of the image leads into
+    /state) and takes the hostname and the MAC address of the container,
+    which change with every container; the binding of the Agent Access
+    settings is therefore released at every start, and Maestro binds them
+    again.
+    """
+    os.umask(HOMES_UMASK)
+    app_dir = prepare_state(state=queue)
+    release_agent_access_binding(app_dir)
+    link_directories(app_dir, output=queue / "outputs")
+    return app_dir
+
+
 def llm_threads():
     """MAESTRO_LLM_THREADS, checked at the start, so an invalid value stops it with its name."""
     import maestro_off_loop
@@ -388,15 +431,31 @@ def llm_threads():
         raise ConfigurationError(str(error)) from error
 
 
+def homes_settings():
+    """The settings of the per-user homes, or None where MAESTRO_HOMES is unset."""
+    import maestro_users
+
+    try:
+        return maestro_users.settings_from_environment()
+    except maestro_users.SettingsError as error:
+        raise ConfigurationError(str(error)) from None
+
+
 def main():
     import uvicorn
 
     # Maestro reads the address it serves on from these, as under Pinokio
     os.environ["SERVER_NAME"], os.environ["SERVER_PORT"] = HOST, str(PORT)
-    app_dir = prepare_state()
-    ensure_machine_id(app_dir)
-    link_directories(app_dir)
-    write_configuration(app_dir, configuration_override(), api_keys_from_files())
+    homes = homes_settings()
+    if homes is None:
+        app_dir = prepare_state()
+        ensure_machine_id(app_dir)
+        link_directories(app_dir)
+        write_configuration(app_dir, configuration_override(), api_keys_from_files())
+    else:
+        app_dir = prepare_homes(Path(homes.queue_dir))
+        write_configuration(app_dir, homes_override(configuration_override()), api_keys_from_files())
+        print(f"[maestro-serve] per-user homes below {homes.homes}, queue in {homes.queue_dir}", flush=True)
 
     os.chdir(app_dir)
     # Maestro imports its modules from the copy, never from the read-only source.
@@ -406,8 +465,18 @@ def main():
     llm_threads()
     launch = runpy.run_path(str(app_dir / "launch.py"), run_name="maestro_launch")
     launch["install_quiet_access_filter"]()
+    app = launch["api"]
+    if homes is not None:
+        import maestro_users
+
+        try:
+            maestro_users.install(launch, homes)
+        except maestro_users.LandlockUnavailable:
+            # the log names why, in the one line start_landlock printed
+            raise SystemExit(1) from None
+        app = maestro_users.UserScope(app, homes)
     print(f"[maestro-serve] Maestro listens on {HOST}:{PORT}", flush=True)
-    uvicorn.run(ForwardedPrefix(launch["api"]), host=HOST, port=PORT)
+    uvicorn.run(ForwardedPrefix(app), host=HOST, port=PORT)
 
 
 def health():

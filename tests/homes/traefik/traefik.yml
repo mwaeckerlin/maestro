@@ -1,0 +1,11 @@
+# the browser reaches Traefik as http://maestro:8080; the X-Forwarded-* headers
+# of a client are not trusted, so Traefik writes its own
+entryPoints:
+  web:
+    address: ":8080"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+log:
+  level: INFO
+accessLog: {}
