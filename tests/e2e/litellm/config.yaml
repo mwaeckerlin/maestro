@@ -1,14 +1,15 @@
-# The language models of the song writer and prompt enhancement tests: all
-# names serve qwen3:0.6b of tests/e2e/ollama, so a chosen model reaches LiteLLM
-# under its own name. chat and chat-large reach Ollama's OpenAI-compatible /v1
-# through LiteLLM's openai provider, as a LiteLLM in front of Ollama offers its
-# models in production, and receive every parameter Maestro sends.
+# The language models of the song writer and prompt enhancement tests, each
+# under its own name, so a chosen model reaches LiteLLM under that name.
+# chat and chat-large serve qwen3:0.6b of tests/e2e/ollama: they reach Ollama's
+# OpenAI-compatible /v1 through LiteLLM's openai provider, as a LiteLLM in
+# front of Ollama offers its models in production, and receive every parameter
+# Maestro sends.
 # A request without a seed, such as Write Song of the interface, samples with
 # seed 7 like the API tests; with a random seed qwen3:0.6b at times repeats
 # itself up to Max tokens, and the song takes longer than the test waits.
-# ollama-chat goes through LiteLLM's ollama_chat provider without drop_params,
-# which refuses the presence_penalty of upstream's prompt enhancement with
-# HTTP 400: the provider refusal of the prompt enhancement tests.
+# refused goes to the model of tests/e2e/fake-llm, which answers a model it
+# does not serve with HTTP 400 «unknown model refused»: the provider refusal
+# of the prompt enhancement tests, whatever the version of LiteLLM.
 model_list:
   - model_name: chat
     litellm_params:
@@ -22,9 +23,11 @@ model_list:
       api_base: http://ollama:11434/v1
       api_key: none
       seed: 7
-  - model_name: ollama-chat
+  - model_name: refused
     litellm_params:
-      model: ollama_chat/qwen3:0.6b
-      api_base: http://ollama:11434
+      model: openai/refused
+      api_base: http://fake-llm:8000/v1
+      # fake-llm takes the synthetic key, which is LiteLLM's master key as well
+      api_key: os.environ/LITELLM_MASTER_KEY
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

@@ -182,7 +182,7 @@ def test_options_list_the_models_of_the_provider():
     options = requests.get(OPTIONS, timeout=30).json()
     assert options == {
         "provider": "remote",
-        "models": ["chat", "chat-large", "ollama-chat"],
+        "models": ["chat", "chat-large", "refused"],
         "model": "chat",
         "reasoning": ["default", "off", "low", "medium", "high"],
         "default_reasoning": "default",
@@ -252,7 +252,7 @@ def test_unreachable_provider_names_its_address():
     ({"max_new_tokens": None}, "song_writer.invalid_answer_tokens", {"value": "None", "minimum": 1}),
     ({"reasoning": "extreme"}, "song_writer.invalid_reasoning", {"value": "extreme"}),
     # a model LiteLLM does not list for Maestro's key
-    ({"llm_model": "o1-pro"}, "song_writer.invalid_model", {"value": "o1-pro", "allowed": ["chat", "chat-large", "ollama-chat"]}),
+    ({"llm_model": "o1-pro"}, "song_writer.invalid_model", {"value": "o1-pro", "allowed": ["chat", "chat-large", "refused"]}),
 ])
 def test_invalid_choice_is_refused_before_the_model_is_loaded(body, code, params):
     detail = error(write(**body), 400, code)
@@ -540,7 +540,7 @@ def test_panel_offers_and_keeps_the_choice(page: Page):
         "Language model", "Thinking", "Max tokens",
     ]
     model, thinking, max_tokens = (writer.get_by_label(name) for name in ("Language model", "Thinking", "Max tokens"))
-    expect(model.locator("option")).to_have_text(["chat", "chat-large", "ollama-chat"])
+    expect(model.locator("option")).to_have_text(["chat", "chat-large", "refused"])
     expect(model).to_have_value("chat")
     expect(thinking.locator("option")).to_have_text(["Model's default", "Off", "Low", "Medium", "High"])
     expect(thinking).to_have_value("default")

@@ -19,6 +19,7 @@ music rendering of services.director_pipeline are replaced.
 import ast
 import asyncio
 import base64
+import importlib.util
 import math
 import os
 import re
@@ -47,6 +48,18 @@ from services.studio_enhancement import (  # noqa: E402
 )
 
 LAUNCH = "/opt/maestro/src/app/launch.py"
+
+
+def ace_music_handler():
+    """The handler of ACE Music, whose names launch.py imports; alone, without the handlers of models/TTS/__init__.py."""
+    spec = importlib.util.spec_from_file_location("ace_music_flash_handler",
+                                                  "/opt/maestro/src/app/models/TTS/ace_music_flash_handler.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ace_music = ace_music_handler()
 # what the song writers of launch.py need from their module
 SONG_WRITER_CONSTANTS = {
     "_SONG_WRITER_FALLBACK", "_SONG_WRITER_FALLBACK_INSTRUMENTAL",
@@ -56,6 +69,8 @@ SONG_WRITER_FUNCTIONS = {
     "_llm_default_device", "_ensure_llm_loaded", "_music3_writer_duration_instruction",
     "_parse_song_output", "llm_write_song", "llm_generate",
     "_build_music_gen_params", "director_generate_music",
+    # the writer guide of ACE Music and the check that its terms are accepted
+    "_ace_music_writer_guide", "_require_ace_music_terms",
 }
 # the route of the song writer settings, which only the patched launch.py has
 SONG_WRITER_OPTIONAL = {"llm_write_song_options"}
@@ -350,6 +365,10 @@ LAUNCH_GLOBALS = {
     "torch": types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
     # the queued job keeps its phase and message
     "update_job": lambda job, **changes: job.update(changes),
+    # the names launch.py imports from the handler of ACE Music
+    "_ACE_MUSIC_LICENSE_URL": ace_music.LICENSE_URL, "_ACE_MUSIC_MODEL": ace_music.MODEL_TYPE,
+    "_ACE_MUSIC_TERMS_KEY": ace_music.TERMS_KEY, "_ACE_MUSIC_TERMS_REQUIRED": ace_music.TERMS_REQUIRED,
+    "_ACE_MUSIC_TERMS_VERSION": ace_music.TERMS_VERSION,
 }
 exec(compile(launch_source(), LAUNCH, "exec"), LAUNCH_GLOBALS)
 

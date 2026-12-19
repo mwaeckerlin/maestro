@@ -165,7 +165,7 @@ def test_chosen_model_and_max_tokens_reach_the_model():
 def test_options_list_the_models_of_the_provider():
     assert requests.get(OPTIONS, timeout=30).json() == {
         "provider": "remote",
-        "models": ["chat", "chat-large", "ollama-chat"],
+        "models": ["chat", "chat-large", "refused"],
         "model": "chat",
         "reasoning": ["default", "off", "low", "medium", "high"],
         "default_reasoning": "default",
@@ -202,7 +202,7 @@ def test_invalid_setting_names_the_setting():
 
 
 @pytest.mark.parametrize("body, code, params", [
-    ({"llm_model": "gone-model"}, "enhance.invalid_model", {"value": "gone-model", "allowed": ["chat", "chat-large", "ollama-chat"]}),
+    ({"llm_model": "gone-model"}, "enhance.invalid_model", {"value": "gone-model", "allowed": ["chat", "chat-large", "refused"]}),
     ({"reasoning": "extreme"}, "enhance.invalid_reasoning",
      {"value": "extreme", "allowed": ["default", "off", "low", "medium", "high"]}),
     ({"max_tokens": 0}, "enhance.invalid_max_tokens", {"value": 0, "minimum": 1}),
@@ -285,15 +285,15 @@ def test_unreachable_provider_names_its_address():
 
 
 def test_provider_refusal_reports_the_providers_message():
-    # LiteLLM's ollama_chat provider without drop_params refuses the
-    # presence_penalty of upstream's enhancement with HTTP 400
-    services(llm_model_id="ollama-chat")
+    # LiteLLM sends the model refused to fake-llm, which refuses a model it
+    # does not serve with HTTP 400, and LiteLLM passes the refusal on
+    services(llm_model_id="refused")
     detail = error(enhance(), 502, "enhance.provider_error")
     assert detail["params"]["status"] == 400, detail
-    assert "presence_penalty" in detail["params"]["provider_message"], detail
+    assert "unknown model refused" in detail["params"]["provider_message"], detail
     assert detail["message"] == (
         f"The language model provider refused the request with HTTP 400: {detail['params']['provider_message']}")
-    assert {"model": "ollama-chat", "reasoning": "default", "max_tokens": DEFAULT_MAX_TOKENS}.items() <= detail["params"].items()
+    assert {"model": "refused", "reasoning": "default", "max_tokens": DEFAULT_MAX_TOKENS}.items() <= detail["params"].items()
 
 
 def test_queued_enhancement_returns_a_prompt_with_the_defaults():
@@ -385,7 +385,7 @@ def test_settings_offer_and_keep_the_choice(page: Page):
         "Language model", "Thinking", "Max tokens",
     ]
     model, thinking, max_tokens = (settings.get_by_label(name) for name in ("Language model", "Thinking", "Max tokens"))
-    expect(model.locator("option")).to_have_text(["chat", "chat-large", "ollama-chat"])
+    expect(model.locator("option")).to_have_text(["chat", "chat-large", "refused"])
     expect(model).to_have_value("chat")
     expect(thinking.locator("option")).to_have_text(["Model's default", "Off", "Low", "Medium", "High"])
     expect(thinking).to_have_value("default")

@@ -1851,18 +1851,31 @@ def asgi_call(app, scope, body=b""):
     return sent
 
 
+# the prefix of upstream's router of the clip import, services/web_media_routes.py
+CLIP_ROUTE = "/api/v1/editor/media/from-url"
+
+
 def scoped_app(record):
     """A FastAPI application with every reviewed route of maestro_routes, served by the endpoint record, in the
     order upstream serves them: its routes, GET /api/v1/unreviewed, which no review lists, then the mounts
-    /classic and /, served by an ASGI application that calls record as well."""
+    /classic and /, served by an ASGI application that calls record as well. The routes of the clip import
+    come from a router with a prefix inside a router of include_router, as upstream includes its routers."""
     import maestro_routes
-    from fastapi import FastAPI, Request
+    from fastapi import APIRouter, FastAPI, Request
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    clips = APIRouter(prefix=CLIP_ROUTE)
     for key in maestro_routes.ROUTES:
         method, path = key.split(" ", 1)
-        if method != "MOUNT":
+        if method == "MOUNT":
+            continue
+        if path.startswith(CLIP_ROUTE):
+            clips.add_api_route(path[len(CLIP_ROUTE):], record, methods=[method])
+        else:
             app.add_api_route(path, record, methods=[method])
+    services = APIRouter()
+    services.include_router(clips)
+    app.include_router(services)
     app.add_api_route("/api/v1/unreviewed", record, methods=["GET"])
 
     async def mounted(scope, receive, send):
@@ -1955,12 +1968,25 @@ def _():
             {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/agent-access/owner-login", "method": "POST"},
             # a route of upstream no review lists
             {"peer": "10.0.1.7", "headers": alice, "path": "/api/v1/unreviewed"},
+            # a route of an included router that is switched off
+            {"peer": "10.0.1.7", "headers": alice, "path": f"{CLIP_ROUTE}/clip/character", "method": "POST"},
             # trudy's .maestro is a link into alice's folder
             {"peer": "10.0.1.7", "headers": [(b"x-authentik-username", b"trudy")]},
         ):
             status, body = request(**case)
             assert status == 403 and body["detail"].startswith("Access refused: "), (case, status, body)
             assert not seen, f"{case} reached the application"
+        # a route of APIRouter.frontend of FastAPI 0.137 and later, which serves where no other route matches
+        from fastapi import FastAPI
+
+        with tempfile.TemporaryDirectory() as built:
+            Path(built, "index.html").write_text("<p>frontend</p>")
+            front = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+            front.router.frontend("/front", directory=built)
+            sent = asgi_call(maestro_users.UserScope(front, settings, log=lambda *args, **kwargs: None),
+                             {"type": "http", "method": "GET", "path": "/front/index.html", "root_path": "",
+                              "query_string": b"", "headers": alice, "client": ("10.0.1.7", 1234)})
+        assert sent[0]["status"] == 403 and b"frontend route" in sent[1]["body"], sent
         # reading the shared libraries, his own uploads, the models and his acceptance of terms pass, and
         # so do the Load of the language model, the guide of a checkpoint and the cleanup of duplicate
         # models, which their routes check themselves
@@ -1972,7 +1998,10 @@ def _():
                                     ("/api/v1/llm/unload", "POST", b""),
                                     ("/api/v1/checkpoints/wan/generate-guide", "POST", b""),
                                     ("/api/v1/storage/duplicates/reclaim", "POST", b""),
-                                    ("/api/v1/storage/duplicates/remove-linked", "POST", b"")):
+                                    ("/api/v1/storage/duplicates/remove-linked", "POST", b""),
+                                    # the routes of an included router, by the path they serve
+                                    (CLIP_ROUTE, "POST", b""), (f"{CLIP_ROUTE}/clip/preview", "GET", b""),
+                                    (f"{CLIP_ROUTE}/clip", "DELETE", b"")):
             assert request("10.0.1.7", headers=alice, path=path, method=method, query=query)[0] == 200, path
         # an upstream answer that a shared cache would keep for every user is private
         sent = call("10.0.1.7", headers=alice)
@@ -2725,6 +2754,10 @@ def _():
         (bob / "secret.png").write_bytes(b"bob")
         (alice / "own.png").write_bytes(b"alice")
         (alice / "escape.png").symlink_to(bob / "secret.png")
+        # the kernel resolves into-bob before the .. after it: alice/into-bob/../x is bob/x
+        (bob / "sub").mkdir()
+        (alice / "into-bob").symlink_to(bob / "sub")
+        beside_link = f"{alice}/into-bob/.."
         app = Path(os.path.realpath(directory)) / "queue" / "app"
         (app / "uploads" / "characters").mkdir(parents=True)
         (app / "uploads" / "earlier.png").write_bytes(b"without a user")
@@ -2744,6 +2777,9 @@ def _():
             "a delete in bob's folder": lambda: os.remove(bob / "secret.png"),
             "an upload of the time without users": lambda: open(earlier, "rb").read(),
             "a program on bob's file": lambda: subprocess.run(["ffprobe", str(bob / "secret.png")], capture_output=True),
+            "a folder beside the target of a link": lambda: os.mkdir(f"{beside_link}/planted"),
+            "a rename beside the target of a link": lambda: os.rename(alice / "own.png", f"{beside_link}/moved.png"),
+            "a replace beside the target of a link": lambda: os.replace(alice / "own.png", f"{beside_link}/moved.png"),
         }
         with as_user("alice", alice):
             for name, access in refused.items():
@@ -2755,12 +2791,13 @@ def _():
                     raise AssertionError(f"alice was given {name}")
             assert (alice / "own.png").read_bytes() == b"alice"
             (alice / "new.png").write_bytes(b"new")
-            assert sorted(os.listdir(alice)) == [".maestro", "escape.png", "new.png", "own.png"]
+            assert sorted(os.listdir(alice)) == [".maestro", "escape.png", "into-bob", "new.png", "own.png"]
             assert Path(hero).read_text() == "{}"
             # the image has no cat: Python prints her file, from a program in her folder
             (alice / "show.py").write_text("import sys\nprint(open(sys.argv[1]).read(), end='')\n")
             assert run(sys.executable, str(alice / "show.py"), str(alice / "own.png")) == "alice"
         assert (bob / "secret.png").read_bytes() == b"bob" and not (bob / "planted.png").exists()
+        assert sorted(os.listdir(bob)) == ["secret.png", "sub"]
         assert not (alice / "copy.png").exists()
         # without a user, as Maestro at its start, nothing is refused
         assert (alice / "escape.png").read_bytes() == b"bob"
@@ -3181,6 +3218,8 @@ def _():
                     "a folder in the app directory": lambda: os.mkdir(app / "own-folder"),
                     "a copy into the app directory": lambda: shutil.copyfile(alice / "notes.txt", app / "copy.txt"),
                     "a delete in the app directory": lambda: os.remove(app / "launch.py"),
+                    # compiled code Maestro's process loads lies in its home, never in the app directory
+                    "the cache of Triton in the app directory": lambda: os.makedirs(app / "cache" / "triton" / "kernel"),
                 }.items():
                     try:
                         access()
@@ -3193,7 +3232,7 @@ def _():
                     app.joinpath(*parts[:-1]).mkdir(parents=True, exist_ok=True)
                     with open(app.joinpath(*parts), "w") as stream:
                         stream.write("of every job")
-                os.makedirs(app / "cache" / "triton" / "kernel", exist_ok=True)
+                os.makedirs(app / "cache" / "magi2" / "kernel", exist_ok=True)
                 shutil.copyfile(app / "launch.py", alice / "launch-copy.py")
                 # an argument of a program that is no file, such as a filter, is no write into the app directory
                 maestro_users._audit("subprocess.Popen", ("ffmpeg", ["ffmpeg", "-i", str(alice / "clip.mp4"), "-vf",
@@ -3550,8 +3589,8 @@ def _():
         api.include_router(create_web_media_router(lambda: directory, library=library))
         try:
             maestro_users.bind_web_clips(clips, api)
-            endpoints = {(method, route.path): route.endpoint for route in api.router.routes
-                         for method in getattr(route, "methods", ())}
+            endpoints = {(method, path): route.endpoint for _router, route, path in maestro_users.api_routes(api.router)
+                         for method in route.methods}
             preview = endpoints[("GET", f"{clips.ROUTE}/{{preview_id}}/preview")]
             release = endpoints[("DELETE", f"{clips.ROUTE}/{{preview_id}}")]
             session = types.SimpleNamespace(id="clip-of-alice", expires=time.monotonic() + 60, touch=lambda: None,
@@ -4238,7 +4277,9 @@ def routes_in_source(path):
         found.append((f"{kind} {prefix}{route}" if None not in (prefix, route) else None, f"{path.name}:{owner}"))
 
     declaring = {"get", "post", "put", "delete", "patch", "head", "options", "websocket", "add_api_websocket_route",
-                 "add_websocket_route", "mount", "api_route", "add_api_route", "add_route", "include_router"}
+                 "add_websocket_route", "mount", "api_route", "add_api_route", "add_route", "include_router",
+                 # FastAPI 0.137 and later: the routes of a built frontend, which UserScope refuses
+                 "frontend"}
     # a decorator such as @api.get("/x") is a call as well
     for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
         owner = getattr(getattr(call.func, "value", None), "id", None)
@@ -4258,7 +4299,9 @@ def routes_in_source(path):
                 found.append((None, f"{path.name}:{call.lineno} {owner}.{name}"))
             continue
         methods = next((keyword.value for keyword in call.keywords if keyword.arg == "methods"), None)
-        if name in ("get", "post", "put", "delete", "patch", "head", "options"):
+        if name == "frontend":
+            found.append((None, f"{path.name}:{call.lineno} {owner}.frontend, whose routes UserScope refuses"))
+        elif name in ("get", "post", "put", "delete", "patch", "head", "options"):
             add(name.upper(), owner, route)
         elif name in ("websocket", "add_api_websocket_route", "add_websocket_route"):
             add("WEBSOCKET", owner, route)

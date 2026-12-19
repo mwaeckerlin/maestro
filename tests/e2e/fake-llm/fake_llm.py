@@ -13,7 +13,9 @@ this server answers itself, below /v1, as an OpenAI-compatible model whose
 answer has neither section. Below /empty/v1 the same model answers with empty
 content and finish_reason "stop", as a reasoning model can, which the prompt
 enhancement tests need. Both answer a streamed request (`"stream": true`) as
-server-sent events, as the prompt enhancement asks for.
+server-sent events, as the prompt enhancement asks for. Below /v1 a model
+other than MODELS gets HTTP 400 «unknown model …»: LiteLLM's model refused
+comes here, for the provider refusal of the prompt enhancement tests.
 
 /v1/models and /empty/v1/models list MODELS for the key in FAKE_LLM_KEY only. Every completion
 request, relayed or answered, is kept and served at /fake/requests, the figures

@@ -1,5 +1,23 @@
 # Bugs
 
+## B19: A folder, rename or delete through a link and `..` lands beside the link's target
+
+Fixed in 1.0.32, found in coder's review of 1.0.32, there since 1.0.31. The check of a user's file access put the path in normal form before it resolved its links, so `<folder>/link/../x` counted as `<folder>/x`, while the kernel resolves `link` first and reaches `x` beside the link's target. An open was safe, because the open for writing checks the opened file again, but a new folder, a rename, a replace and a delete, which only the check of the path guards, could land beside the target of a link in the user's folder, such as in another user's folder. The check and the check of the paths a request names now resolve the links before each `..`, as the kernel does.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_audit_refuses_the_files_of_another_user`.
+
+## B18: A user's write into his own folder is refused where `MAESTRO_HOMES` lies in the app directory
+
+Fixed in 1.0.32, found in the pipeline of 1.0.31. The check of a user's file access refused every write in the app directory outside the files Maestro writes there for every job, also a write into the user's own folder where `MAESTRO_HOMES` lies in the app directory, with «lies in the app directory every user shares». Setting a workspace and a Director queue failed with it. A write into the user's own folder is no longer refused as one into the app directory.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_launch_works_in_the_folder_and_with_the_settings_of_the_user` and `homes_director_runs_each_pipeline_and_queue_as_its_user`.
+
+## B17: With `MAESTRO_HOMES`, Maestro does not start on FastAPI 0.137 or later
+
+Fixed in 1.0.32, found in the pipeline of 1.0.31, there since upstream Maestro v4.6.0 brings FastAPI 0.163. From FastAPI 0.137 on, a router of `include_router` stays one entry of the including router, which holds its routes, where older versions copied the routes into the list of the including router. The per-user homes found no route `DELETE /api/v1/editor/media/from-url/{preview_id}` of the clip import in that list, so the start stopped with «launch.py has no route DELETE …», and the check of a request read no path from such an entry. `maestro_users.api_routes` reads the routes of included routers with the path they serve, the replacement of the clip route puts its endpoint into the router that holds it, and the check of a request takes the route FastAPI's `_match` names in an included router, as FastAPI's own telemetry does.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_a_clip_session_of_the_editor_answers_its_user_only` and `homes_scope_gives_each_request_its_user_or_403`, which serves the routes of the clip import from a router with a prefix inside an included router; `npm run test:homes`, whose stack starts with the clip import of the image.
+
 ## B16: YuE2 with an audio prompt fails on the install of its score packages
 
 Fixed in 1.0.31, found in coder's review of 1.0.31, there since the image runs as a user. On its first job with an audio prompt (`POST /api/v1/generate`), YuE2's `models/TTS/yue2/score_dependencies.py` installs the packages of `requirements-score.txt` it does not find, mir_eval, pretty_midi, mido and importlib_resources, with `uv pip install --no-deps` into `/opt/maestro/venv`. The image copies the venv as owner 0 with mode 0755 and Maestro runs as uid 100, so the install fails with `EACCES` and the job with it. `bin/upstream-install.py yue2-score` installs them at build time from the same file and with `--no-deps`, as upstream does, so YuE2 finds them and installs nothing.

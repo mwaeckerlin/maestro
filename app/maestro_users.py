@@ -439,8 +439,20 @@ def route_path(scope):
     return path
 
 
+def served_route(route, scope):
+    """The route that serves scope once route matched it fully, or None.
+
+    FastAPI 0.137 and later keep a router of include_router as one entry; its _match names the route of the
+    router that serves scope, with the context that carries the path the route serves, as FastAPI's own
+    telemetry resolves it. A copy of scope keeps the keys _match sets out of the request."""
+    while route is not None and hasattr(route, "original_router"):
+        _, _, matched, context = route._match(dict(scope))
+        route = matched if context is None else (context.starlette_route or context)
+    return route
+
+
 def route_key(route, scope):
-    """The key of maestro_routes.ROUTES for a route of Starlette."""
+    """The key of maestro_routes.ROUTES for a route of Starlette, or for FastAPI's context of an included route."""
     from starlette.routing import Mount
 
     if isinstance(route, Mount):
@@ -462,13 +474,20 @@ def route_refusal(app, scope, routes):
     # the first full match serves the request, as in Starlette's router
     for route in router.routes:
         if route.matches(scope)[0] == Match.FULL:
-            key = route_key(route, scope)
+            served = served_route(route, scope)
+            if served is None:
+                return f"{path} has no route Maestro could check"
+            key = route_key(served, scope)
             kind = routes.get(key)
             if kind is None:
                 return f"{key} is no route reviewed for per-user homes"
             if kind not in maestro_routes.OPEN:
                 return f"{key} {kind} and is switched off for per-user homes"
             return None
+    # FastAPI 0.137 and later serve a route of APIRouter.frontend where no other route matches; no review lists one
+    low_priority = getattr(router, "_match_low_priority", None)
+    if low_priority is not None and low_priority(dict(scope))[0] != Match.NONE:
+        return f"{path} is served by a frontend route of FastAPI, which no review lists for per-user homes"
     return None
 
 
@@ -653,10 +672,12 @@ def _beside_folder(text, home, settings, in_app):
     """Where the path text lies outside the folder home, or None; in_app also resolves it in the app directory."""
     maps = _hooks["paths"]
     queue = os.path.realpath(settings.queue_dir)
-    absolute = posixpath.normpath(text if text.startswith("/") else _REAL_JOIN(home, text))
+    joined = text if text.startswith("/") else _REAL_JOIN(home, text)
+    absolute = posixpath.normpath(joined)
     if _system_path(absolute):
         return "in /proc, /dev or /sys, whose files may name another file when the request runs"
-    real = os.path.realpath(absolute)
+    # the links resolved before each .., as the kernel resolves the path
+    real = os.path.realpath(joined)
     library = maps is not None and maps.library(real)
     for candidate in (absolute, real):
         if within(candidate, settings.homes) and not within(candidate, home):
@@ -670,7 +691,7 @@ def _beside_folder(text, home, settings, in_app):
     # native code opens a relative path in the app directory, its working directory
     for root in maps.roots:
         absolute = posixpath.normpath(_REAL_JOIN(root, text))
-        real = os.path.realpath(absolute)
+        real = os.path.realpath(_REAL_JOIN(root, text))
         if _system_path(absolute):
             return "in /proc, /dev or /sys, whose files may name another file when the request runs"
         if any(maps.state(path) is not None or maps.machine(path) for path in (absolute, real)):
@@ -1017,8 +1038,11 @@ def _refusal(path, home, write=True, cwd=None, program=False):
         return None
     if not text:
         return None
-    absolute = os.path.normpath(text if os.path.isabs(text) else _REAL_JOIN(cwd or os.getcwd(), text))
-    real = os.path.realpath(absolute)
+    joined = text if os.path.isabs(text) else _REAL_JOIN(cwd or os.getcwd(), text)
+    absolute = os.path.normpath(joined)
+    # the links resolved before each .., as the kernel resolves the path: home/link/../x lies beside the target of
+    # link, where normpath would put it in home
+    real = os.path.realpath(joined)
     homes = _hooks["settings"].homes
     for candidate in (absolute, real):
         if within(candidate, homes) and not within(candidate, home):
@@ -1039,8 +1063,9 @@ def _refusal(path, home, write=True, cwd=None, program=False):
         owners = ()
     if owners is not None and not _kept_by(owners, paths):
         return f"{text} lies in the files Maestro keeps for every user in its queue directory"
+    # the user's own folder is his also where MAESTRO_HOMES lies in the app directory
     if (write and not program and owners is None and (paths.in_app(absolute) or paths.in_app(real)) and not paths.library(real)
-            and not paths.machine(absolute) and not paths.machine(real)):
+            and not paths.machine(absolute) and not paths.machine(real) and not within(real, home)):
         return f"{text} lies in the app directory every user shares, outside your Maestro folder"
     requested = current_requested.get()
     if (text in requested or absolute in requested) and not within(real, home) and (write or not paths.library(real)):
@@ -2211,14 +2236,36 @@ def bind_sam(inpaint):
 
 # --- binding upstream ------------------------------------------------------
 
-def replace_route(api, path, method, make_endpoint):
-    """Put make_endpoint(upstream's endpoint) in the place of upstream's route method path."""
+def api_routes(router, prefix=""):
+    """(router, route, path) for every APIRoute of router: router holds route in its list, path is the path it serves.
+
+    FastAPI 0.137 and later keep a router of include_router as one entry, whose original_router holds its routes;
+    older versions copy those routes into the list of the including router."""
     from fastapi.routing import APIRoute
 
-    for index, route in enumerate(api.router.routes):
-        if isinstance(route, APIRoute) and route.path == path and method in route.methods:
-            api.router.add_api_route(path, make_endpoint(route.endpoint), methods=[method], name=route.name)
-            api.router.routes[index] = api.router.routes.pop()
+    for route in router.routes:
+        included = getattr(route, "original_router", None)
+        if included is not None:
+            context = getattr(route, "include_context", None)
+            yield from api_routes(included, prefix + getattr(context, "prefix", ""))
+        elif isinstance(route, APIRoute):
+            yield router, route, prefix + route.path
+
+
+def replace_route(api, path, method, make_endpoint):
+    """Put make_endpoint(upstream's endpoint) in the place of upstream's route method path."""
+    for router, route, served in api_routes(api.router):
+        if served == path and method in route.methods:
+            index = router.routes.index(route)
+            # add_api_route puts the router's own prefix before the path it gets
+            own = getattr(router, "prefix", "")
+            router.add_api_route(route.path[len(own):] if own and route.path.startswith(own) else route.path,
+                                 make_endpoint(route.endpoint), methods=[method], name=route.name,
+                                 status_code=route.status_code, response_class=route.response_class)
+            router.routes[index] = router.routes.pop()
+            changed = getattr(router, "_mark_routes_changed", None)
+            if changed is not None:
+                changed()
             return
     raise RuntimeError(f"launch.py has no route {method} {path}, which the per-user homes replace")
 

@@ -6,7 +6,7 @@
 #                  relay to LiteLLM, the same relay with a slow list of models,
 #                  and a model that answers without sections (tests/e2e/fake-llm)
 #   litellm     -> LiteLLM with the models chat and chat-large through its
-#                  openai provider, and ollama-chat through ollama_chat
+#                  openai provider, and refused, which fake-llm refuses
 #                  (tests/e2e/litellm)
 #   ollama      -> qwen3:0.6b on the CPU behind LiteLLM (tests/e2e/ollama)
 #   proxy       -> Traefik with the route of the Swarm deployment:
