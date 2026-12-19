@@ -4131,10 +4131,11 @@ def _():
         capture = cv2.VideoCapture(str(bob / "clip.avi"))
         assert capture.isOpened()
         capture.release()
-        # a video on which OpenCV corrupts its memory ends its decoder in release, which frees OpenCV's buffers after
-        # a frame was read: an Outpaint job reads the first frame and releases the capture, and release raises
-        # VideoDecoderEnded, which names the video, logs the user and the request, and waits for the decoder, so the
-        # video gets no job
+        # a video on which OpenCV corrupts its memory ends its decoder once a frame is read: an Outpaint job reads the
+        # first frame and releases the capture, and the call in which the decoder ends raises VideoDecoderEnded, which
+        # names the video, logs the user and the request, and waits for the decoder, so the video gets no job. On
+        # amd64 OpenCV answers the frame and the decoder ends in release, which frees its buffers; on arm64 it ends
+        # in read already (pipeline run 50538778956)
         printed = io.StringIO()
         with as_user("alice", alice), contextlib.redirect_stdout(printed):
             token = maestro_users.current_work.set("request POST /api/v1/media-flow/outpaint")
@@ -4142,14 +4143,15 @@ def _():
                 capture = cv2.VideoCapture(str(alice / "crash.avi"))
                 child = capture._child
                 assert capture.isOpened() and capture.get(cv2.CAP_PROP_FRAME_WIDTH) == 16.0
-                assert capture.read()[0]
                 try:
+                    capture.read()
                     capture.release()
                 except maestro_users.VideoDecoderEnded as error:
                     assert str(error).startswith("Video decoder ended: crash.avi could not be read (it ended by SIG"), \
                         error
                 else:
-                    raise AssertionError(f"the decoder of crash.avi released it and ended with {child.wait(10)}")
+                    raise AssertionError(f"the decoder of crash.avi read and released it and ended with "
+                                         f"{child.wait(10)}")
             finally:
                 maestro_users.current_work.reset(token)
         assert (f"[maestro-users] the video decoder of alice for {alice / 'crash.avi'} ended in request POST "
