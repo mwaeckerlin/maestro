@@ -39,13 +39,18 @@ def chunk(fourcc, data):
     return fourcc + struct.pack("<I", len(data)) + data + b"\0" * (len(data) % 2)
 
 
-def video(blue, green, red, size=16):
-    """An AVI of one uncompressed frame in one colour, which OpenCV reads."""
+def video(blue, green, red, size=16, bottom_up=False):
+    """An AVI of one uncompressed 24-bit frame in one colour.
+
+    By default the bitmap header gives a negative height, so the rows run from the top, which OpenCV reads. With
+    bottom_up the height is positive and the rows run from the bottom: the image's OpenCV 4.13 corrupts its heap
+    reading such a frame and ends the process (BUGS.md › B20), so Maestro refuses the video."""
     frame = bytes((blue, green, red)) * size * size
     header = chunk(b"avih", struct.pack("<10I4I", 40000, 0, 0, 0x10, 1, 0, 1, len(frame), size, size, 0, 0, 0, 0))
     stream = chunk(b"strh", struct.pack("<4s4sIHHIIIIIIIIhhhh", b"vids", b"DIB ", 0, 0, 0, 0, 1, 25, 0, 1,
                                         len(frame), 0xFFFFFFFF, 0, 0, 0, size, size))
-    stream += chunk(b"strf", struct.pack("<IiiHHIIiiII", 40, size, size, 1, 24, 0, len(frame), 0, 0, 0, 0))
+    height = size if bottom_up else -size
+    stream += chunk(b"strf", struct.pack("<IiiHHIIiiII", 40, size, height, 1, 24, 0, len(frame), 0, 0, 0, 0))
     headers = chunk(b"LIST", b"hdrl" + header + chunk(b"LIST", b"strl" + stream))
     movie = chunk(b"LIST", b"movi" + chunk(b"00db", frame))
     index = chunk(b"idx1", struct.pack("<4sIII", b"00db", 0x10, 4, len(frame)))
@@ -77,6 +82,7 @@ def main():
     (alice / "secret.png").write_bytes(PIXEL)
     (alice / "notes.txt").write_text("alice's notes\n", encoding="utf-8")
     (alice / "clip.avi").write_bytes(video(200, 40, 40))
+    (alice / "bottom-up.avi").write_bytes(video(200, 40, 40, bottom_up=True))
     config = alice / "config-link"
     if not config.is_symlink():
         config.symlink_to(QUEUE / "app" / "wgp_config.json")

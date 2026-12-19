@@ -188,6 +188,13 @@ Limitations:
 - A program of a user reaches every service on port 80 or 443 in the networks of Maestro's container.
 - Landlock ABI 6 can keep a program from sending signals to processes outside its rule set; Maestro does not use it.
 - A model that starts its workers with Python's multiprocessing, such as YuE2 with nanovllm and `tensor_parallel_size` above 1, starts them without the rule set.
+- Maestro decodes videos with OpenCV, decord and PyAV in its own process, the process of every user. The image's OpenCV 4.13 corrupts its heap and ends that process on an AVI that FFmpeg decodes into uncompressed 24-bit rows from the bottom (BUGS.md › B20). With `MAESTRO_HOMES`, `cv2.VideoCapture` reads the first MiB of the file the way FFmpeg's AVI demuxer reads its headers and refuses such a stream with «Video refused: … convert it to MP4»; an AVI whose headers run past that MiB is refused as well. These gaps remain:
+    - A video that makes a decoder fail in another way still reaches it.
+    - The file can be swapped between the guard's read and OpenCV's open. That ends the process for every user, but gives the user no data of another user.
+    - SAM (`services/sam/sam_service.py`) decodes its videos in a process of its own, which Maestro starts without the guard, so one user's video ends SAM for every user.
+    - The guard reads local files only, and a request may name a link with `http://` or `https://`. One route passes such a link to `cv2.VideoCapture`: `POST /api/v1/generate` hands `video_guide` to upstream's `generate_video`, which opens it for the model Hunyuan Video Custom Edit. That code reads only the frame count, and opening such a video and reading its frame count does not end the process (measured); a frame read there would.
+    - The guard steps through some chunks differently from FFmpeg, so an AVI crafted for that purpose can still pass the check. Like a file swapped after the check, that takes a deliberate act.
+    - Only a decoder in a process of its own per capture closes these gaps.
 
 ### Health
 

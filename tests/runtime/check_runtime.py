@@ -3763,6 +3763,152 @@ def _():
         assert sent[-1] == "/etc/hostname"
 
 
+def uncompressed_avi(bits, height, compression=0, size=16, colour=(200, 40, 40), form=(b"RIFF", b"AVI "),
+                     layout="strl", junk=()):
+    """An AVI of one uncompressed frame, as tests/homes/setup/setup.py writes it: a positive height stores the rows
+    from the bottom, a negative one from the top; 24 bits per pixel in colour, other depths in grey.
+
+    form is the RIFF chunk and its form type. layout says where strh and strf stand: "strl" in a LIST strl of the
+    LIST hdrl, as writers place them; "hdrl" directly in the LIST hdrl; "other" in a LIST of another name; "riff" at
+    RIFF level; "second" in a second LIST hdrl; "split" each in a LIST strl of its own. junk gives the sizes of the
+    JUNK chunks before the headers."""
+    import struct
+
+    def chunk(fourcc, data):
+        return fourcc + struct.pack("<I", len(data)) + data + b"\0" * (len(data) % 2)
+
+    def listed(kind, *chunks):
+        return chunk(b"LIST", kind + b"".join(chunks))
+
+    row = (size * bits // 8 + 3) // 4 * 4
+    frame = bytes(colour) * size * size if bits == 24 else bytes([120]) * row * size
+    masks = struct.pack("<III", 0xF800, 0x07E0, 0x001F) if compression == 3 else b""
+    header = chunk(b"avih", struct.pack("<10I4I", 40000, 0, 0, 0x10, 1, 0, 1, len(frame), size, size, 0, 0, 0, 0))
+    strh = chunk(b"strh", struct.pack("<4s4sIHHIIIIIIIIhhhh", b"vids", b"DIB ", 0, 0, 0, 0, 1, 25, 0, 1,
+                                      len(frame), 0xFFFFFFFF, 0, 0, 0, size, size))
+    strf = chunk(b"strf", struct.pack("<IiiHHIIiiII", 40, size, height, 1, bits, compression, len(frame),
+                                      0, 0, 0, 0) + masks)
+    headers = {"strl": listed(b"hdrl", header, listed(b"strl", strh, strf)),
+               "hdrl": listed(b"hdrl", header, strh, strf),
+               "other": listed(b"hdrl", header, listed(b"misc", strh, strf)),
+               "riff": header + strh + strf,
+               "second": listed(b"hdrl", header) + listed(b"hdrl", listed(b"strl", strh, strf)),
+               "split": listed(b"hdrl", header, listed(b"strl", strh), listed(b"strl", strf))}[layout]
+    padding = b"".join(chunk(b"JUNK", bytes(length)) for length in junk)
+    movie = listed(b"movi", chunk(b"00db", frame))
+    index = chunk(b"idx1", struct.pack("<4sIII", b"00db", 0x10, 4, len(frame)))
+    return chunk(form[0], form[1] + padding + headers + movie + index)
+
+
+@check("homes_opencv_refuses_an_avi_it_reads_by_corrupting_its_memory")
+def _():
+    import cv2
+
+    import maestro_users
+
+    maestro_users.bind_opencv(cv2)
+    guarded = cv2.VideoCapture
+    # a second binding keeps the one guard
+    maestro_users.bind_opencv(cv2)
+    assert cv2.VideoCapture is guarded and guarded.__name__ == "VideoCapture"
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        refused = {"bottom-up.avi": uncompressed_avi(24, 16), "bottom-up-bitfields.avi": uncompressed_avi(24, 16, 3),
+                   # FFmpeg flips the rows of BI_BITFIELDS whatever the sign of the height
+                   "top-down-bitfields.avi": uncompressed_avi(24, -16, 3),
+                   # FFmpeg reads the content, whatever the name says
+                   "bottom-up.mp4": uncompressed_avi(24, 16)}
+        for name, content in refused.items():
+            (folder / name).write_bytes(content)
+            # the guard refuses before OpenCV opens the file, so this check never reads such a frame itself
+            for open_it in (lambda: cv2.VideoCapture(str(folder / name)),
+                            lambda: cv2.VideoCapture(filename=str(folder / name)),
+                            lambda: cv2.VideoCapture(folder / name),
+                            lambda: cv2.VideoCapture().open(str(folder / name))):
+                try:
+                    open_it()
+                except maestro_users.VideoRefused as error:
+                    assert f"Video refused: {name} is an AVI of uncompressed frames stored from the bottom row up" in \
+                        str(error) and "convert it to MP4" in str(error), error
+                else:
+                    raise AssertionError(f"OpenCV opened {name}, on whose frame it corrupts its heap")
+        # FFmpeg reads the stream in each RIFF form type of its AVI demuxer and wherever strh and strf stand (each
+        # of these crashes the image's OpenCV, measured), and the guard finds it there; with the rows from the top
+        # each reads in its colour
+        variants = {f"the form type {form[1]!r}": {"form": form}
+                    for form in ((b"RIFF", b"AVIX"), (b"RIFF", b"AVI\x19"), (b"ON2 ", b"ON2f"))}
+        variants.update({f"the layout {layout}": {"layout": layout}
+                         for layout in ("hdrl", "other", "riff", "second", "split")})
+        for case, options in variants.items():
+            assert maestro_users.bottom_up_avi(uncompressed_avi(24, 16, **options)), case
+            (folder / "variant.avi").write_bytes(uncompressed_avi(24, 16, **options))
+            try:
+                cv2.VideoCapture(str(folder / "variant.avi"))
+            except maestro_users.VideoRefused as error:
+                assert "Video refused: variant.avi is an AVI" in str(error), error
+            else:
+                raise AssertionError(f"OpenCV opened the AVI of {case}, on whose frame it corrupts its heap")
+            (folder / "variant.avi").write_bytes(uncompressed_avi(24, -16, **options))
+            capture = cv2.VideoCapture(str(folder / "variant.avi"))
+            read, frame = capture.read()
+            assert read and frame[0, 0].tolist() == [200, 40, 40], (case, read, frame)
+            capture.release()
+        # two JUNK chunks of 600 000 bytes, which FFmpeg skips, push the headers past the guard's read limit: what
+        # follows the cut is unknown, so the guard refuses even rows from the top
+        for height in (16, -16):
+            (folder / "padded.avi").write_bytes(uncompressed_avi(24, height, junk=(600000, 600000)))
+            try:
+                cv2.VideoCapture(str(folder / "padded.avi"))
+            except maestro_users.VideoRefused as error:
+                assert "Video refused: padded.avi is an AVI" in str(error), error
+            else:
+                raise AssertionError(f"OpenCV opened an AVI of height {height} whose headers pass the read limit")
+        # FFmpeg ends the header at a JUNK chunk over 1 000 000 bytes and opens no stream, and so does the guard
+        (folder / "junk.avi").write_bytes(uncompressed_avi(24, 16, junk=(1000001,)))
+        assert not maestro_users.bottom_up_avi(uncompressed_avi(24, 16, junk=(1000001,)))
+        assert not cv2.VideoCapture(str(folder / "junk.avi")).isOpened()
+        # the same frame with its rows from the top reads in its colour, and so do the depths OpenCV reads from the
+        # bottom without harm
+        (folder / "top-down.avi").write_bytes(uncompressed_avi(24, -16))
+        capture = cv2.VideoCapture(str(folder / "top-down.avi"))
+        read, frame = capture.read()
+        assert capture.isOpened() and read and frame[0, 0].tolist() == [200, 40, 40], (read, frame)
+        capture.release()
+        reopened = cv2.VideoCapture()
+        assert reopened.open(str(folder / "top-down.avi")) and reopened.read()[0]
+        reopened.release()
+        for bits, compression in ((8, 0), (16, 0), (32, 0), (16, 3)):
+            name = f"bottom-up-{bits}-{compression}.avi"
+            (folder / name).write_bytes(uncompressed_avi(bits, 16, compression))
+            capture = cv2.VideoCapture(str(folder / name))
+            assert capture.read()[0], name
+            capture.release()
+        # a missing file, a text file and a truncated AVI with oversized chunks go to OpenCV, which opens none
+        (folder / "notes.txt").write_text("notes\n", encoding="utf-8")
+        (folder / "truncated.avi").write_bytes(b"RIFF\xff\xff\xff\xffAVI LIST\xff\xff\xff\xffhdrlLIST\xff\xff\xff\xff")
+        for name in ("missing.avi", "notes.txt", "truncated.avi"):
+            assert not cv2.VideoCapture(str(folder / name)).isOpened(), name
+        assert not maestro_users.bottom_up_avi(uncompressed_avi(24, 16)[:100])
+        # a camera index is no file
+        maestro_users.refuse_bottom_up_avi(0)
+        assert isinstance(cv2.VideoCapture(), cv2.VideoCapture)
+    # the guard reads the file through the checks of the user's folder, so alice reads no header of bob's video
+    with tempfile.TemporaryDirectory() as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        (folders["bob"] / "clip.avi").write_bytes(uncompressed_avi(24, -16))
+        app = Path(os.path.realpath(directory)) / "app"
+        app.mkdir()
+        maestro_users.install_hooks(maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24")), str(app))
+        with as_user("alice", folders["alice"]):
+            try:
+                cv2.VideoCapture(str(folders["bob"] / "clip.avi"))
+            except maestro_users.AccessRefused as error:
+                assert str(error.strerror).startswith("Access refused: "), error
+            else:
+                raise AssertionError("alice opened bob's video")
+
+
 @check("homes_threads_and_pools_run_as_their_user")
 def _():
     import threading

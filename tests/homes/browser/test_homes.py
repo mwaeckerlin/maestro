@@ -242,10 +242,13 @@ def test_a_path_of_a_request_opens_files_of_the_own_folder_only(signed_in):
         response = probe(path)
         # upstream's probe answers the refusal of ffprobe as a file it cannot read
         assert response.status in (400, 403) and "Access refused" in response.json()["detail"], (path, response.text())
-    # her own file, and a model every user reads, reach ffprobe, which finds no video in them
-    for path in (str(folder("alice") / "notes.txt"), DEPLOYMENT_CHECKPOINT):
-        own = probe(path)
-        assert own.status == 400 and "Access refused" not in own.json()["detail"], (path, own.text())
+    # her own file reaches ffprobe, which finds no video in the text
+    notes = probe(str(folder("alice") / "notes.txt"))
+    assert notes.status == 400 and "Access refused" not in notes.json()["detail"], notes.text()
+    # a model every user reads reaches ffprobe, which reads the PNG the deployment keeps as its checkpoint as one
+    # image, whose length upstream v4.6.0 answers
+    model = probe(DEPLOYMENT_CHECKPOINT)
+    assert model.status == 200 and "duration_seconds" in model.json(), model.text()
 
 
 def test_a_tool_that_opens_videos_with_native_code_reads_no_file_of_another_user(signed_in):
@@ -273,6 +276,25 @@ def test_a_tool_that_opens_videos_with_native_code_reads_no_file_of_another_user
     assert own.status == 200 and len(own.json()["job_ids"]) == 1, own.text()
     assert "Access refused" not in json.dumps(own.json()["errors"]), own.text()
     assert (folder("alice") / f"{own.json()['job_ids'][0]}.png").read_bytes().startswith(PNG)
+
+
+def test_a_video_opencv_reads_by_corrupting_its_memory_is_refused_and_maestro_keeps_answering(signed_in):
+    alice, bob = signed_in("alice"), signed_in("bob")
+
+    def outpaint(path):
+        return alice.post("/api/v1/media-flow/outpaint", data={
+            "files": [path], "margins_percent": [10, 10, 10, 10], "model_type": "outpaint"})
+
+    # her AVI of uncompressed rows from the bottom, on which OpenCV corrupts its heap and ends the process
+    refused = outpaint(str(folder("alice") / "bottom-up.avi"))
+    assert refused.status == 200 and refused.json()["job_ids"] == [], refused.text()
+    assert "Video refused: bottom-up.avi" in json.dumps(refused.json()["errors"]), refused.text()
+    # Maestro still answers both users (listed requires 200), and the same clip with its rows from the top reaches
+    # OpenCV
+    listed(alice)
+    listed(bob)
+    own = outpaint(str(folder("alice") / "clip.avi"))
+    assert own.status == 200 and len(own.json()["job_ids"]) == 1, own.text()
 
 
 def test_a_clip_preview_of_the_editor_answers_the_user_who_opened_it_only(signed_in):
@@ -365,7 +387,9 @@ def test_settings_and_api_keys_belong_to_their_user(signed_in):
     stored = state("alice") / "settings" / "wgp_config.json"
     assert_group_shares(stored)
     assert key in stored.read_text()
-    assert not (state("bob") / "settings" / "wgp_config.json").exists()
+    # bob's settings file, which an earlier test of his own settings may have left, holds nothing of alice's
+    bob_stored = state("bob") / "settings" / "wgp_config.json"
+    assert not bob_stored.exists() or key not in bob_stored.read_text()
 
 
 def test_the_studio_queue_starts_the_held_jobs_of_its_user_only(signed_in):

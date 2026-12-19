@@ -68,6 +68,9 @@ SONG_WRITER_CONSTANTS = {
 SONG_WRITER_FUNCTIONS = {
     "_llm_default_device", "_ensure_llm_loaded", "_music3_writer_duration_instruction",
     "_parse_song_output", "llm_write_song", "llm_generate",
+    # the check of the images a request to llm_generate attaches, which upstream v4.6.0 runs on every request, and
+    # the join it checks each image with
+    "_llm_image_paths", "_safe_join",
     "_build_music_gen_params", "director_generate_music",
     # the writer guide of ACE Music and the check that its terms are accepted
     "_ace_music_writer_guide", "_require_ace_music_terms",
@@ -80,6 +83,9 @@ ENHANCEMENT_CONSTANTS = {"_PUBLIC_LLM_PROVIDERS", "_DEFAULT_LLM_REPO"}
 ENHANCEMENT_FUNCTIONS = {
     "_interactive_enhancement_slot", "_guard_interactive_llm_against_generation", "_enhancement_settings_snapshot",
     "_active_lora_hint", "_llm_enhance_prompt_payload", "llm_enhance_prompt",
+    # the enhancement with WanGP's own enhancer and the transcript of the source audio, both of which
+    # _llm_enhance_prompt_payload of upstream v4.6.0 calls
+    "_enhance_with_wangp", "_source_audio_enhancement_transcript",
     # the enhancement of a queued job once its turn on the GPU comes
     "_apply_deferred_prompt_enhancement",
 }

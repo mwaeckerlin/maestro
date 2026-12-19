@@ -21,6 +21,7 @@ import posixpath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2194,6 +2195,124 @@ def bind_web_media_relay(module):
     module.ThreadingHTTPServer = UserRelay
 
 
+class VideoRefused(ValueError):
+    """A video the image's OpenCV reads only by corrupting the memory of Maestro's process (BUGS.md › B20)."""
+
+
+# how much of an AVI the guard of OpenCV reads to find the headers of its streams
+AVI_HEADERS_LIMIT = 1 << 20
+# the RIFF form types FFmpeg's AVI demuxer reads (libavformat/avidec.c › avi_headers); its AMV form carries no
+# bitmap header in strf and stays out
+AVI_FORMS = ((b"RIFF", b"AVI "), (b"RIFF", b"AVIX"), (b"RIFF", b"AVI\x19"), (b"ON2 ", b"ON2f"))
+# the chunks avidec.c reads in a case of their own; any other chunk over AVI_CHUNK_LIMIT bytes ends its header,
+# and so do the tags of AVI_STREAM_TAGS before the first stream
+AVI_HEADER_CHUNKS = (b"IDIT", b"dmlh", b"amvh", b"avih", b"strh", b"strf", b"strd", b"indx", b"vprp", b"idx1")
+AVI_STREAM_TAGS = (b"strn", b"isbj", b"inam", b"iart", b"icop", b"icmt", b"ignr", b"ipod", b"isof")
+AVI_CHUNK_LIMIT = 1000000
+# the biCompression values of uncompressed rows in a BITMAPINFOHEADER
+BI_RGB, BI_BITFIELDS = 0, 3
+
+
+def bottom_up_avi(data):
+    """Whether data, the start of a file, is an AVI that FFmpeg decodes into 24-bit rows from the bottom: a video
+    stream with biCompression BI_RGB and a positive biHeight, or BI_BITFIELDS, which FFmpeg flips whatever the sign
+    of the height. The pass follows avidec.c: a LIST gives only its subtype, so its chunks count as chunks of the
+    header; INFO and ncdt are read whole; a strf belongs to the stream of the last strh, wherever that stands; the
+    header ends at LIST movi or at a chunk avidec.c gives up on. Where the read limit cut the header before its end,
+    the stream after the cut is unknown, and the file counts as such an AVI."""
+    if (data[:4], data[8:12]) not in AVI_FORMS:
+        return False
+    position, kind, streams = 12, None, False
+    while position + 8 <= len(data):
+        fourcc = data[position:position + 4]
+        size = struct.unpack_from("<I", data, position + 4)[0]
+        body = position + 8
+        if fourcc == b"LIST":
+            subtype = data[body:body + 4]
+            if subtype == b"movi":
+                return False
+            position = body + size if subtype in (b"INFO", b"ncdt") else body + 4
+            continue
+        if fourcc == b"strh":
+            if body + 4 > len(data):
+                break
+            stream = data[body:body + 4]
+            if stream != b"pads":
+                # a DV stream leaves the stream list, so a strf after it has no stream
+                kind = None if stream in (b"iavs", b"ivas") else stream
+                streams = True
+            # avidec.c skips a strh without its pad byte
+            position = body + size
+            continue
+        if fourcc == b"strf" and kind == b"vids" and size:
+            if body + 20 > len(data):
+                break
+            height, _, bits, compression = struct.unpack_from("<iHHI", data, body + 8)
+            if bits == 24 and (compression == BI_BITFIELDS or compression == BI_RGB and height > 0):
+                return True
+            # avidec.c reads the 40 bytes of the bitmap header, even from a shorter strf
+            position = body + max(size, 40) + (size & 1)
+            continue
+        if size > AVI_CHUNK_LIMIT and fourcc not in AVI_HEADER_CHUNKS and not (streams and fourcc in AVI_STREAM_TAGS):
+            return False
+        position = body + size + (size & 1)
+    return len(data) >= AVI_HEADERS_LIMIT
+
+
+def refuse_bottom_up_avi(source):
+    """Raise VideoRefused where source is a file OpenCV would read by corrupting its memory; a file the check cannot
+    read goes to OpenCV, which answers it as before, while a file a user may not read stays refused."""
+    if not isinstance(source, (str, bytes, os.PathLike)):
+        return
+    try:
+        with open(source, "rb") as file:
+            data = file.read(AVI_HEADERS_LIMIT)
+    except AccessRefused:
+        raise
+    except (OSError, ValueError):
+        return
+    if bottom_up_avi(data):
+        raise VideoRefused(f"Video refused: {os.path.basename(os.fsdecode(source))} is an AVI of uncompressed frames "
+                           "stored from the bottom row up, which OpenCV cannot read safely; convert it to MP4 and "
+                           "choose it again")
+
+
+def bind_opencv(cv2):
+    """cv2.VideoCapture refuses an AVI of uncompressed 24-bit rows from the bottom, on which the image's OpenCV
+    corrupts its heap and ends Maestro's process for every user (BUGS.md › B20); upstream calls it through the
+    module attribute, so the replacement reaches every caller. Any other source opens as before.
+
+    The replacement holds an OpenCV capture and passes every other attribute on to it. A subclass of OpenCV's type
+    is no option: OpenCV 4.13 corrupts the heap when it frees an instance of any Python subclass, even an empty one
+    that never opened a file (measured in the image). So the static cv2.VideoCapture.waitAny, the one native function
+    that takes captures, is not reached through the replacement; no Python file in the image calls it (measured)."""
+    original = cv2.VideoCapture
+    if getattr(original, "maestro_refuses_bottom_up_avi", False):
+        return
+
+    class VideoCapture:
+        maestro_refuses_bottom_up_avi = True
+
+        def __init__(self, *args, **kwargs):
+            # open takes the arguments of OpenCV's constructor, so an empty capture opened with them is the same
+            self._capture = original()
+            if args or kwargs:
+                self.open(*args, **kwargs)
+
+        def open(self, *args, **kwargs):
+            refuse_bottom_up_avi(args[0] if args else kwargs.get("filename"))
+            return self._capture.open(*args, **kwargs)
+
+        def __getattr__(self, name):
+            # called only for a name the replacement lacks; _capture is missing only before __init__ set it
+            if name == "_capture":
+                raise AttributeError(name)
+            return getattr(self._capture, name)
+
+    VideoCapture.__qualname__ = VideoCapture.__name__ = original.__name__
+    cv2.VideoCapture = VideoCapture
+
+
 def bind_character_thumbnails(library):
     """The still of a video character, which upstream's ffmpeg writes into the character library every user reads,
     is made without a user: its input and output are files of the library, never a path of the request, and every
@@ -2780,6 +2899,9 @@ def install(launch, settings):
     import services.llm_service as llm_service
     import services.web_media_import as web_clips
 
+    import cv2
+
+    bind_opencv(cv2)
     editor_projects._escape_drawtext = drawtext_text
     bind_character_thumbnails(character_library)
     bind_sam(inpaint)
