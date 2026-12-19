@@ -1,10 +1,58 @@
 # Bugs
 
+## B28: The log named a local path that holds «://» as a broken link
+
+Found and fixed in 1.0.34, before its release. The log line and the error of a decoder that ended took every source that holds «://» for a link and rebuilt it without its user, password, query and fragment, so a local path such as `/home/alice/odd://clip.avi` appeared as `:///home/alice/odd://clip.avi`. Since then only a source with a scheme counts as a link, and a local path appears as it is.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_the_log_names_a_local_path_with_a_colon_and_slashes_as_it_is`.
+
+## B27: A capture that failed on the server's event loop waited for its decoder
+
+Found and fixed in 1.0.34, before its release. On the server's event loop, a capture whose decoder failed ended the decoder and waited for it there: after the kill until the kernel ended it, and up to 5 seconds where the decoder had closed its answers. The kernel ends a decoder in an uninterruptible read, such as of a hung network file system, only when that read returns, so every user waited past `MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT`. Since then such a capture waits for a decoder that ended on its own at most for what is left of `MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT`, for its exit status, and hands every other decoder to a thread of its own, which ends it and frees its slots. A decoder of a dropped capture gets a thread of its own as well, so one decoder stuck in such a read holds up the end of no other decoder and keeps no other slot.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_a_failed_capture_on_the_server_loop_does_not_wait_for_its_decoder`.
+
+## B26: A capture opened again on the server's event loop started with its loop time used
+
+Found and fixed in 1.0.34, before its release. The `MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT` of a capture on the server's event loop counted from its first start and never started again, so a capture released and opened again, or opened again after a start that failed, had only what was left, and its new decoder could be ended after its first call or before it started. Since then every start of a decoder starts these seconds again.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_a_capture_opened_again_on_the_server_loop_gets_the_whole_loop_timeout`.
+
+## B25: A decoder memory that cannot work started, and every OpenCV read failed
+
+Found and fixed in 1.0.34, before its release. `MAESTRO_VIDEO_DECODER_MEMORY` took any whole number from 1. A value such as 4, meant as GiB, or one past what `setrlimit` takes started Maestro, and every decoder then ended with the exit status 1, so every OpenCV read failed. Since then a value below 1600 MiB, the measured need of a decoder (1538 to 1594 MiB after one frame of 1280×720 on 16 CPUs), or above 8796093022207 MiB stops the start with the name of the variable, its value and the measured need.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_the_memory_of_a_video_decoder_must_fit_its_need_and_setrlimit`.
+
+## B24: A capture on the server's event loop held every user for up to 120 seconds a call
+
+Found and fixed in 1.0.34, before its release. The upload and the `scail2` generation start a decoder on the server's event loop where ffprobe cannot read a video. Its start and each call waited up to `MAESTRO_VIDEO_DECODER_TIMEOUT`, 120 seconds by default, so one crafted video held every user for minutes. Since then such a capture takes at most `MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT` seconds in all, 5 by default, its start and every call together, and its decoder is ended after that.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_a_capture_on_the_server_loop_takes_the_loop_timeout`.
+
+## B23: The log named a link of a video with its user, password and query
+
+Found and fixed in 1.0.34, before its release. The log line of a decoder that ended named the source of its capture as it stood, so a link such as `https://user:token@host/clip.mp4?token=…` put its credentials into the log every administrator reads. Since then the log line and the error name a link without its user, password, query and fragment.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_the_log_names_a_link_without_its_credentials`.
+
+## B22: A capture on the server's event loop failed with a ValueError
+
+Found and fixed in 1.0.34, before its release. A capture on the server's event loop takes a decoder slot without waiting; it called `BoundedSemaphore.acquire(blocking=False, timeout=-1)`, which Python refuses with «can't specify timeout for non-blocking acquire», so every such capture failed. Since then it passes no timeout where it does not wait, and a capture beyond the limit is refused at once with «Video refused: …».
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_decodes_in_a_process_of_its_own`.
+
+## B21: A capture freed under the lock of the decoders stopped every later capture
+
+Found and fixed in 1.0.34, before its release. A capture freed without `release` ended its decoder in `__del__`, which takes the lock of the decoders. The garbage collector can free a capture in a thread that holds that lock, while a start creates a thread or a semaphore; the thread then waited for itself, and every later capture, on the server's event loop too, waited for ever. Since then `__del__` takes no lock: it kills the decoder and hands it to a thread of its own, which waits for it and frees its slots.
+
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_a_capture_freed_under_the_lock_of_the_decoders_ends_its_decoder`.
+
 ## B20: An uncompressed AVI with its rows from the bottom ends the server in OpenCV
 
-Guarded in 1.0.33 for the measured layout, found in the pipeline of 1.0.32. The image's OpenCV 4.13.0, which upstream installs, corrupts its heap in `VideoCapture.read` through its FFmpeg backend on an AVI of uncompressed 24-bit frames whose bitmap header gives a positive height, the layout with the rows from the bottom: `read` answers the frame, and the process ends with a segmentation fault or «double free or corruption (out)». Measured in `mwaeckerlin/maestro:latest` with no code of Maestro for 24 bits with BI_RGB, also in the RIFF form types AVIX, «AVI\x19» and ON2 and with strh and strf directly in `hdrl`, in a LIST of another name, at RIFF level, in a second `hdrl` and in two LISTs; 8, 16 and 32 bits with BI_RGB, BI_BITFIELDS with 16, 24 and 32 bits, and every depth with the rows from the top read without harm, and PyAV, decord and imageio read the 24-bit file. FFmpeg flips the rows of BI_BITFIELDS whatever the sign of the height, so 24 bits with BI_BITFIELDS and a negative height read upside down. Opening such a file and reading its frame count does not crash; reading the frame does. In `npm run test:homes` the batch Outpaint of such a video, which opens it with OpenCV in the server process, ended the server, and every later request answered 502. With `MAESTRO_HOMES`, `cv2.VideoCapture` reads the first MiB of a file before OpenCV opens it, passes its chunks the way FFmpeg's AVI demuxer (`libavformat/avidec.c`) reads its headers, and refuses with «Video refused: …» a video stream that FFmpeg decodes into 24-bit rows from the bottom: BI_RGB with a positive height, or BI_BITFIELDS with any height. It also refuses an AVI whose headers the MiB cuts before LIST `movi`. Upstream's batch Outpaint answers the refusal among the errors of that video. A subclass of OpenCV's type was no option: OpenCV 4.13 corrupts the heap when it frees an instance of any Python subclass. So the replacement holds an OpenCV capture and passes every other attribute on to it. The gaps that remain are listed in the README under Limitations.
+Fixed in 1.0.34, guarded in 1.0.33 for the measured layout, found in the pipeline of 1.0.32. The image's OpenCV 4.13.0, which upstream installs, corrupts its heap in `VideoCapture.read` through its FFmpeg backend on an AVI of uncompressed 24-bit frames whose bitmap header gives a positive height, the layout with the rows from the bottom: `read` answers the frame, and the process ends with a segmentation fault or «double free or corruption (out)». Measured in `mwaeckerlin/maestro:latest` with no code of Maestro for 24 bits with BI_RGB, also in the RIFF form types AVIX, «AVI\x19» and ON2 and with strh and strf directly in `hdrl`, in a LIST of another name, at RIFF level, in a second `hdrl` and in two LISTs; 8, 16 and 32 bits with BI_RGB, BI_BITFIELDS with 16, 24 and 32 bits, and every depth with the rows from the top read without harm, and PyAV, decord and imageio read the 24-bit file. FFmpeg flips the rows of BI_BITFIELDS whatever the sign of the height, so 24 bits with BI_BITFIELDS and a negative height read upside down. Opening such a file and reading its frame count does not crash; reading the frame does. In `npm run test:homes` the batch Outpaint of such a video, which opens it with OpenCV in the server process, ended the server, and every later request answered 502. With `MAESTRO_HOMES`, `cv2.VideoCapture` reads the first MiB of a file before OpenCV opens it, passes its chunks the way FFmpeg's AVI demuxer (`libavformat/avidec.c`) reads its headers, and refuses with «Video refused: …» a video stream that FFmpeg decodes into 24-bit rows from the bottom: BI_RGB with a positive height, or BI_BITFIELDS with any height. It also refuses an AVI whose headers the MiB cuts before LIST `movi`. Upstream's batch Outpaint answers the refusal among the errors of that video. A subclass of OpenCV's type was no option: OpenCV 4.13 corrupts the heap when it frees an instance of any Python subclass. So the replacement of 1.0.33 held an OpenCV capture and passed every other attribute on to it. The check of the headers steps through some chunks differently from FFmpeg: an AVI with a data stream before the video stream, whose `strf` of one byte lacks its pad byte, passes the check, and FFmpeg reads the video behind it, which ended the process again (measured). Since 1.0.34 the replacement decodes every capture in a process of its own, `app/maestro_video_decoder.py`, under the Landlock rule set of the user and with an environment without keys; on such a video the decoder answers `read` and ends in the following `release`, which frees OpenCV's buffers in that process, while a capture that reads no frame releases it without harm (measured); `release` raises «Video decoder ended: …», and Maestro's process keeps serving every user. The check of the headers stays, for its message that says how to convert the video. decord, PyAV and SAM are listed in the README under Limitations.
 
-Regression: `tests/runtime/check_runtime.py`, `homes_opencv_refuses_an_avi_it_reads_by_corrupting_its_memory`; `tests/homes/browser/test_homes.py`, `test_a_video_opencv_reads_by_corrupting_its_memory_is_refused_and_maestro_keeps_answering`.
+Regression: `tests/runtime/check_runtime.py`, `homes_opencv_refuses_an_avi_it_reads_by_corrupting_its_memory` and `homes_opencv_decodes_in_a_process_of_its_own`; `tests/homes/browser/test_homes.py`, `test_a_video_opencv_reads_by_corrupting_its_memory_is_refused_and_maestro_keeps_answering` and `test_a_video_whose_decoder_ends_gets_no_job_and_maestro_keeps_answering`.
 
 ## B19: A folder, rename or delete through a link and `..` lands beside the link's target
 

@@ -9,6 +9,7 @@ environment.
 
 Usage: python check_runtime.py (exit code 0 when every check passes)
 """
+import asyncio
 import contextlib
 import contextvars
 import errno
@@ -19,11 +20,13 @@ import io
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -3788,15 +3791,21 @@ def uncompressed_avi(bits, height, compression=0, size=16, colour=(200, 40, 40),
                                       len(frame), 0xFFFFFFFF, 0, 0, 0, size, size))
     strf = chunk(b"strf", struct.pack("<IiiHHIIiiII", 40, size, height, 1, bits, compression, len(frame),
                                       0, 0, 0, 0) + masks)
+    # a data stream before the video, whose strf of one byte has no pad byte: FFmpeg skips a strf of a data stream
+    # without one, so it reads the video stream behind it, while Maestro's guard counts the pad byte
+    data = chunk(b"strh", struct.pack("<4s4sIHHIIIIIIIIhhhh", b"dats", b"\0\0\0\0", 0, 0, 0, 0, 1, 25, 0, 1,
+                                      0, 0xFFFFFFFF, 0, 0, 0, 0, 0)) + b"strf" + struct.pack("<I", 1) + b"\0"
     headers = {"strl": listed(b"hdrl", header, listed(b"strl", strh, strf)),
                "hdrl": listed(b"hdrl", header, strh, strf),
                "other": listed(b"hdrl", header, listed(b"misc", strh, strf)),
                "riff": header + strh + strf,
                "second": listed(b"hdrl", header) + listed(b"hdrl", listed(b"strl", strh, strf)),
-               "split": listed(b"hdrl", header, listed(b"strl", strh), listed(b"strl", strf))}[layout]
+               "split": listed(b"hdrl", header, listed(b"strl", strh), listed(b"strl", strf)),
+               "behind-data": listed(b"hdrl", header) + data + listed(b"strl", strh, strf)}[layout]
     padding = b"".join(chunk(b"JUNK", bytes(length)) for length in junk)
-    movie = listed(b"movi", chunk(b"00db", frame))
-    index = chunk(b"idx1", struct.pack("<4sIII", b"00db", 0x10, 4, len(frame)))
+    stream = b"01db" if layout == "behind-data" else b"00db"
+    movie = listed(b"movi", chunk(stream, frame))
+    index = chunk(b"idx1", struct.pack("<4sIII", stream, 0x10, 4, len(frame)))
     return chunk(form[0], form[1] + padding + headers + movie + index)
 
 
@@ -3907,6 +3916,740 @@ def _():
                 assert str(error.strerror).startswith("Access refused: "), error
             else:
                 raise AssertionError("alice opened bob's video")
+
+
+# a decoder that answers what the mode in its first argument says: open with the bool 2; and after open answered
+# true, read with a status byte of 2, a frame whose length or dtype does not fit its header, a frame of more
+# dimensions than a video has, a side over 65536, a frame over the largest of 8K, an answer of the wrong kind, or
+# nothing; getBackendName with a text of 5000 bytes; "slow" answers open, get and release correctly, each after 0.4
+# seconds, and "slower" each after 1 second; "linger" answers open and release correctly and ends 2 seconds after the
+# end of its requests; after open answered, "close" closes its answers on the next request and does not end, and
+# "exit" ends with the exit status 3
+FAKE_DECODER = """
+import json, os, struct, sys, time
+
+mode, out = sys.argv[1], sys.stdout.buffer
+frames = {"length": (1, 3, 16, 16, 3, 100), "dtype": (9, 3, 16, 16, 3, 768), "dimensions": (1, 4, 16, 16, 3, 768),
+          "side": (1, 2, 65537, 1, 1, 65537), "large": (3, 3, 8192, 8192, 4, 8192 * 8192 * 16)}
+while True:
+    length = sys.stdin.buffer.read(4)
+    if len(length) < 4:
+        if mode == "linger":
+            time.sleep(2)
+        sys.exit(0)
+    op = json.loads(sys.stdin.buffer.read(struct.unpack("<I", length)[0]))["op"]
+    if mode in ("slow", "slower"):
+        time.sleep(0.4 if mode == "slow" else 1.0)
+        out.write(struct.pack("<BBB", 0, 1, 1) if op == "open" else struct.pack("<BB", 0, 0) if op == "release"
+                  else struct.pack("<BBd", 0, 2, 16.0))
+    elif mode == "close" and op != "open":
+        # the answers end, and the decoder does not
+        out.flush()
+        os.close(1)
+        time.sleep(60)
+    elif mode == "exit" and op != "open":
+        sys.exit(3)
+    elif mode == "linger" and op == "release":
+        out.write(struct.pack("<BB", 0, 0))
+    elif op == "open":
+        out.write(struct.pack("<BBB", 0, 1, 2 if mode == "bool" else 1))
+    elif mode == "sleep":
+        time.sleep(60)
+    elif mode == "kind":
+        out.write(struct.pack("<BBd", 0, 2, 1.0))
+    elif mode == "status":
+        out.write(struct.pack("<BBB", 2, 3, 0))
+    elif mode == "text":
+        out.write(struct.pack("<BBI", 0, 4, 5000) + bytes(5000))
+    else:
+        dtype, dimensions, height, width, channels, nbytes = frames[mode]
+        out.write(struct.pack("<BBBB", 0, 3, 1, 1)
+                  + struct.pack("<BB3IQ", dtype, dimensions, height, width, channels, nbytes))
+        # the frame itself only where Maestro reads it
+        if mode not in ("side", "large"):
+            out.write(bytes(nbytes))
+    out.flush()
+"""
+
+
+# the median time to open a capture of path, of five, and the time per frame of reading all of its frames, both in
+# milliseconds, and the number of frames
+MEASURE_CAPTURES = """
+import sys, time
+import cv2
+
+def measure(path):
+    starts = []
+    for _ in range(5):
+        started = time.perf_counter()
+        capture = cv2.VideoCapture(path)
+        assert capture.isOpened()
+        starts.append(time.perf_counter() - started)
+        capture.release()
+    capture, frames = cv2.VideoCapture(path), 0
+    started = time.perf_counter()
+    while capture.read()[0]:
+        frames += 1
+    elapsed = time.perf_counter() - started
+    capture.release()
+    return sorted(starts)[2] * 1000, elapsed / max(frames, 1) * 1000, frames
+"""
+
+# what OpenCV's own capture answers to set(CAP_PROP_POS_FRAMES, 2) on the video of argv[1], and the read that follows:
+# both bools and the frame in hexadecimal
+SEEK_CAPTURE = """
+import sys
+import cv2
+
+capture = cv2.VideoCapture(sys.argv[1])
+moved = capture.set(cv2.CAP_PROP_POS_FRAMES, 2)
+read, frame = capture.read()
+print(moved, read, frame.tobytes().hex() if read else "-")
+"""
+
+
+def process_ended(pid):
+    """True where the process pid no longer runs: gone, or a zombie its parent has not waited for."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state in ("Z", "X")
+
+
+@check("homes_opencv_decodes_in_a_process_of_its_own")
+def _():
+    import dataclasses
+
+    import cv2
+    import numpy
+
+    import maestro_users
+
+    maestro_users.bind_opencv(cv2)
+    colour = numpy.full((16, 16, 3), (200, 40, 40), numpy.uint8)
+    # outside the temporary folder, which every program of a user reads
+    with tempfile.TemporaryDirectory(dir="/state") as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        alice, bob = folders["alice"], folders["bob"]
+        (alice / "clip.avi").write_bytes(uncompressed_avi(24, -16))
+        (bob / "clip.avi").write_bytes(uncompressed_avi(24, -16))
+        # FFmpeg reads the video behind a data stream whose strf lacks its pad byte, the check of the headers
+        # misses it, and OpenCV corrupts its memory reading its rows from the bottom
+        (alice / "crash.avi").write_bytes(uncompressed_avi(24, 16, layout="behind-data"))
+        assert not maestro_users.bottom_up_avi(uncompressed_avi(24, 16, layout="behind-data"))
+        app = Path(os.path.realpath(directory)) / "app"
+        app.mkdir()
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+        assert (settings.video_decoders, settings.video_decoders_total, settings.video_decoder_timeout,
+                settings.video_decoder_loop_timeout, settings.video_decoder_memory) == (4, 16, 120.0, 5.0, 4096), \
+            settings
+        maestro_users.install_hooks(settings, str(app))
+        # the frames come from the decoder, as OpenCV reads them
+        capture = cv2.VideoCapture(str(alice / "clip.avi"))
+        child = capture._child
+        assert capture.isOpened() and capture.get(cv2.CAP_PROP_FRAME_COUNT) == 1.0
+        assert capture.getBackendName() and not capture.getExceptionMode()
+        read, frame = capture.read()
+        assert read and frame.dtype == numpy.uint8 and numpy.array_equal(frame, colour), (read, frame)
+        frame[0, 0] = 0
+        assert capture.read() == (False, None)
+        # the same decoder opens the clip again, and grab and retrieve read its frame
+        assert capture.open(str(alice / "clip.avi")) and capture._child is child and capture.grab()
+        read, frame = capture.retrieve()
+        assert read and numpy.array_equal(frame, colour)
+        # set moves a capture to the frame it names: the third of three frames in three colours, as OpenCV's
+        # capture reads it in a process without the per-user homes
+        colours = [(200, 40, 40), (40, 200, 40), (40, 40, 200)]
+        (alice / "colours.bgr").write_bytes(b"".join(bytes(value) * 16 * 16 for value in colours))
+        run("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "16x16", "-r", "25",
+            "-i", str(alice / "colours.bgr"), "-c:v", "ffv1", "-pix_fmt", "bgr0", str(alice / "colours.mkv"))
+        seeking = cv2.VideoCapture(str(alice / "colours.mkv"))
+        moved = seeking.set(cv2.CAP_PROP_POS_FRAMES, 2)
+        read, frame = seeking.read()
+        seeking.release()
+        assert moved is True and read and numpy.array_equal(
+            frame, numpy.full((16, 16, 3), colours[2], numpy.uint8)), (moved, read, frame)
+        printed = run(sys.executable, "-c", SEEK_CAPTURE, str(alice / "colours.mkv")).split()
+        assert printed[:2] == ["True", "True"] and bytes.fromhex(printed[2]) == frame.tobytes(), printed[:2]
+        # its environment holds the program path, the language, the proxies and the options of OpenCV, no key
+        environment = dict(entry.split(b"=", 1) for entry in
+                           Path(f"/proc/{child.pid}/environ").read_bytes().split(b"\0") if entry)
+        assert all(name.decode() in maestro_users.VIDEO_DECODER_VARIABLES or name.startswith(b"OPENCV_")
+                   or name.decode() in maestro_users.VIDEO_DECODER_FIXED for name in environment), environment
+        assert environment[b"OPENBLAS_NUM_THREADS"] == b"1", environment
+        # release ends the decoder, and nothing waits for it any more
+        capture.release()
+        assert child.returncode == 0 and process_ended(child.pid) and child not in maestro_users._decoders
+        assert not capture.isOpened() and capture.read() == (False, None)
+        # an unopened capture answers as OpenCV's
+        empty = cv2.VideoCapture()
+        assert not empty.isOpened() and empty.get(cv2.CAP_PROP_FRAME_COUNT) == 0.0 and empty._child is None
+        # a capture the program drops ends its decoder, which a thread of its own waits for
+        dropped = cv2.VideoCapture(str(alice / "clip.avi"))
+        child = dropped._child
+        del dropped
+        deadline = time.monotonic() + 10
+        while child in maestro_users._decoders and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert process_ended(child.pid) and child not in maestro_users._decoders
+        # the key of the deployment stays out of a decoder's environment
+        os.environ["LITELLM_MASTER_KEY"] = "a key of the deployment"
+        try:
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            environment = Path(f"/proc/{capture._child.pid}/environ").read_bytes()
+            capture.release()
+        finally:
+            del os.environ["LITELLM_MASTER_KEY"]
+        assert b"LITELLM_MASTER_KEY" not in environment and b"a key of the deployment" not in environment
+        # what a decoder costs, as README.md › Limitations gives it: the start of a capture and a frame of 1280x720,
+        # through a decoder and in a process without the per-user homes
+        video = Path(directory) / "measure.mp4"
+        run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=25", "-frames:v", "100",
+            "-pix_fmt", "yuv420p", str(video))
+        through_decoder = {}
+        exec(MEASURE_CAPTURES, through_decoder)
+        decoded = through_decoder["measure"](str(video))
+        printed = run(sys.executable, "-c", MEASURE_CAPTURES + "print(*measure(sys.argv[1]))", str(video))
+        in_process = [float(value) for value in printed.split()]
+        assert decoded[2] == in_process[2] == 100, (decoded, in_process)
+        capture = cv2.VideoCapture(str(video))
+        assert capture.read()[0]
+        peak = re.search(r"^VmPeak:\s*(\d+) kB", Path(f"/proc/{capture._child.pid}/status").read_text(), re.M)
+        capture.release()
+        print(f"OpenCV through a decoder: {decoded[0]:.0f} ms to open a capture, {decoded[1]:.1f} ms a frame of "
+              f"1280x720; in the process itself: {in_process[0]:.0f} ms and {in_process[1]:.1f} ms; address space of "
+              f"a decoder after a frame of 1280x720: {int(peak.group(1)) >> 10} MiB", flush=True)
+        # alice's decoder runs under her Landlock ruleset: past the check of her folder it still opens no video of
+        # bob, which a decoder without a user opens
+        with as_user("alice", alice):
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            assert capture.isOpened()
+            assert capture._ask("open", maestro_users.ANSWER_BOOL, [str(bob / "clip.avi")]) is False
+            capture.release()
+        capture = cv2.VideoCapture(str(bob / "clip.avi"))
+        assert capture.isOpened()
+        capture.release()
+        # a video on which OpenCV corrupts its memory ends its decoder in release, which frees OpenCV's buffers after
+        # a frame was read: an Outpaint job reads the first frame and releases the capture, and release raises
+        # VideoDecoderEnded, which names the video, logs the user and the request, and waits for the decoder, so the
+        # video gets no job
+        printed = io.StringIO()
+        with as_user("alice", alice), contextlib.redirect_stdout(printed):
+            token = maestro_users.current_work.set("request POST /api/v1/media-flow/outpaint")
+            try:
+                capture = cv2.VideoCapture(str(alice / "crash.avi"))
+                child = capture._child
+                assert capture.isOpened() and capture.get(cv2.CAP_PROP_FRAME_WIDTH) == 16.0
+                assert capture.read()[0]
+                try:
+                    capture.release()
+                except maestro_users.VideoDecoderEnded as error:
+                    assert str(error).startswith("Video decoder ended: crash.avi could not be read (it ended by SIG"), \
+                        error
+                else:
+                    raise AssertionError(f"the decoder of crash.avi released it and ended with {child.wait(10)}")
+            finally:
+                maestro_users.current_work.reset(token)
+        assert (f"[maestro-users] the video decoder of alice for {alice / 'crash.avi'} ended in request POST "
+                "/api/v1/media-flow/outpaint: it ended by SIG") in printed.getvalue(), printed.getvalue()
+        assert child.returncode < 0 and process_ended(child.pid) and child not in maestro_users._decoders
+        # an answer the protocol does not allow, and a call without an answer, end the decoder in the same way
+        quick = dataclasses.replace(settings, video_decoder_timeout=1.0)
+        original = maestro_users.VIDEO_DECODER
+        maestro_users._hooks["settings"] = quick
+        try:
+            for mode, call, reason in (
+                    ("length", "read", "it answered a frame of the dtype 1, 3 dimensions, 16x16x3 and 100 bytes"),
+                    ("dtype", "read", "it answered a frame of the dtype 9, 3 dimensions, 16x16x3 and 768 bytes"),
+                    ("dimensions", "read", "it answered a frame of the dtype 1, 4 dimensions"),
+                    ("side", "read", "it answered a frame of the dtype 1, 2 dimensions, 65537x1x1 and 65537 bytes"),
+                    ("large", "read", "it answered a frame of the dtype 3, 3 dimensions, 8192x8192x4 and 1073741824 "
+                                      "bytes"),
+                    ("kind", "read", "it answered read with the status 0 and the kind 2"),
+                    ("status", "read", "it answered read with the status 2 and the kind 3"),
+                    ("text", "getBackendName", "it answered a text of 5000 bytes"),
+                    ("bool", "open", "it answered the bool 2"),
+                    ("sleep", "read", "it did not answer within 1 s")):
+                maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, mode]
+                capture, started = cv2.VideoCapture(), time.monotonic()
+                try:
+                    if call == "open":
+                        capture.open(str(alice / "clip.avi"))
+                    else:
+                        assert capture.open(str(alice / "clip.avi")), mode
+                        getattr(capture, call)()
+                except maestro_users.VideoDecoderEnded as error:
+                    assert f"could not be read ({reason}" in str(error), (mode, error)
+                else:
+                    raise AssertionError(f"the capture took the answer {mode}")
+                assert time.monotonic() - started < 10, mode
+                # the decoder was ended and waited for
+                assert capture._child is None and not maestro_users._decoders, (mode, maestro_users._decoders)
+        finally:
+            maestro_users.VIDEO_DECODER = original
+            maestro_users._hooks["settings"] = settings
+        # one user runs at most MAESTRO_VIDEO_DECODERS decoders at the same time; a capture beyond waits for the
+        # timeout and is refused
+        maestro_users._hooks["settings"] = dataclasses.replace(quick, video_decoders=1)
+        maestro_users._decoder_slots.clear()
+        try:
+            with as_user("alice", alice):
+                first = cv2.VideoCapture(str(alice / "clip.avi"))
+                try:
+                    cv2.VideoCapture(str(alice / "clip.avi"))
+                except maestro_users.VideoRefused as error:
+                    assert str(error) == ("Video refused: clip.avi: 1 video of yours is being read already; "
+                                          "choose it again when one of your jobs is done"), error
+                else:
+                    raise AssertionError("alice ran a second decoder beyond MAESTRO_VIDEO_DECODERS=1")
+                # bob has his own
+                with as_user("bob", bob):
+                    other = cv2.VideoCapture(str(bob / "clip.avi"))
+                    assert other.isOpened()
+                    other.release()
+                # on the server's event loop, a capture does not wait for a slot and is refused at once
+                async def on_the_server_loop():
+                    maestro_users._server_loops.add(asyncio.get_running_loop())
+                    try:
+                        started = time.monotonic()
+                        try:
+                            cv2.VideoCapture(str(alice / "clip.avi"))
+                        except maestro_users.VideoRefused:
+                            return time.monotonic() - started
+                        raise AssertionError("alice's capture on the server loop got a second decoder")
+                    finally:
+                        maestro_users._server_loops.discard(asyncio.get_running_loop())
+
+                maestro_users._hooks["settings"] = dataclasses.replace(settings, video_decoders=1)
+                assert asyncio.run(on_the_server_loop()) < 0.5
+                maestro_users._hooks["settings"] = dataclasses.replace(quick, video_decoders=1)
+                first.release()
+                second = cv2.VideoCapture(str(alice / "clip.avi"))
+                assert second.isOpened()
+                second.release()
+            # all users together run at most MAESTRO_VIDEO_DECODERS_TOTAL decoders
+            maestro_users._hooks["settings"] = dataclasses.replace(quick, video_decoders_total=1)
+            maestro_users._decoder_slots.clear()
+            with as_user("alice", alice):
+                first = cv2.VideoCapture(str(alice / "clip.avi"))
+            with as_user("bob", bob):
+                try:
+                    cv2.VideoCapture(str(bob / "clip.avi"))
+                except maestro_users.VideoRefused as error:
+                    assert str(error) == ("Video refused: clip.avi: Maestro is reading 1 video for all users "
+                                          "already; choose it again later"), error
+                else:
+                    raise AssertionError("bob ran a decoder beyond MAESTRO_VIDEO_DECODERS_TOTAL=1")
+            first.release()
+            # a decoder whose address space is too small for OpenCV ends before it answers
+            maestro_users._hooks["settings"] = dataclasses.replace(quick, video_decoder_memory=16)
+            try:
+                cv2.VideoCapture(str(alice / "clip.avi"))
+            except maestro_users.VideoDecoderEnded as error:
+                assert "could not be read (it ended" in str(error), error
+            else:
+                raise AssertionError("a decoder of 16 MiB opened the clip")
+            assert not maestro_users._decoders
+            # a thread that starts the decoders and ended is replaced
+            maestro_users._hooks["settings"] = quick
+            ended = maestro_users._spawner["thread"]
+            maestro_users._spawner["requests"].put(None)
+            ended.join(10)
+            assert not ended.is_alive()
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            assert capture.isOpened() and maestro_users._spawner["thread"] is not ended
+            capture.release()
+            # a start that takes longer than the timeout ends the capture; a thread that takes no request stands in
+            # for one that hangs
+            original_spawner = dict(maestro_users._spawner)
+            stuck = threading.Thread(target=time.sleep, args=(5,), daemon=True)
+            stuck.start()
+            maestro_users._spawner.update(thread=stuck, requests=queue.SimpleQueue())
+            try:
+                cv2.VideoCapture(str(alice / "clip.avi"))
+            except maestro_users.VideoDecoderEnded as error:
+                assert str(error) == "Video decoder ended: clip.avi could not be read (it did not start within 1 s)", \
+                    error
+            else:
+                raise AssertionError("a capture opened without a thread that starts decoders")
+            finally:
+                maestro_users._spawner.update(original_spawner)
+            assert not maestro_users._decoders
+        finally:
+            maestro_users._hooks["settings"] = settings
+            maestro_users._decoder_slots.clear()
+
+        # the batch Outpaint runs in a thread with a loop of its own, with the JSON body and the context of its request
+        async def outpaint(request):
+            return {"body": await request.json(), "thread": threading.get_ident(), "loop": asyncio.get_running_loop(),
+                    "user": maestro_users.current_user.get()}
+
+        class Request:
+            async def json(self):
+                return {"files": ["clip.avi"]}
+
+        async def served():
+            return await maestro_users.off_loop(outpaint)(Request()), threading.get_ident(), asyncio.get_running_loop()
+
+        with as_user("alice", alice):
+            answer, thread, loop = asyncio.run(served())
+        assert answer["body"] == {"files": ["clip.avi"]} and answer["user"] == "alice", answer
+        assert answer["thread"] != thread and answer["loop"] is not loop, answer
+        assert maestro_users.OFF_LOOP_ROUTES == (("/api/v1/media-flow/outpaint", "POST"),)
+        # the kernel ends a decoder whose Maestro process ended without releasing it
+        helper = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time\nsys.path.insert(0, sys.argv[1])\nimport cv2, maestro_users\n"
+             "maestro_users.bind_opencv(cv2)\ncapture = cv2.VideoCapture(sys.argv[2])\n"
+             "print(capture._child.pid, flush=True)\ntime.sleep(60)\n",
+             os.path.dirname(maestro_users.__file__), str(alice / "clip.avi")],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            pid = int(helper.stdout.readline())
+            assert not process_ended(pid)
+        finally:
+            helper.kill()
+            helper.wait()
+            helper.stdout.close()
+        deadline = time.monotonic() + 10
+        while not process_ended(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert process_ended(pid), f"the decoder {pid} outlived Maestro's process"
+    # the settings of the decoders come from the environment
+    with tempfile.TemporaryDirectory() as directory:
+        base = {"MAESTRO_HOMES": directory, "MAESTRO_TRUSTED_PROXIES": "10.0.1.0/24"}
+        settings = maestro_users.settings_from_environment(homes_environment(
+            **base, MAESTRO_VIDEO_DECODERS="2", MAESTRO_VIDEO_DECODERS_TOTAL="6", MAESTRO_VIDEO_DECODER_TIMEOUT="30.5",
+            MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT="2.5", MAESTRO_VIDEO_DECODER_MEMORY="2048"))
+        assert (settings.video_decoders, settings.video_decoders_total, settings.video_decoder_timeout,
+                settings.video_decoder_loop_timeout, settings.video_decoder_memory) == (2, 6, 30.5, 2.5, 2048), \
+            settings
+        # the least and the most address space a decoder can work with
+        for memory in ("1600", str(((1 << 63) - 1) >> 20)):
+            assert maestro_users.settings_from_environment(homes_environment(
+                **base, MAESTRO_VIDEO_DECODER_MEMORY=memory)).video_decoder_memory == int(memory), memory
+        for name, value in (("MAESTRO_VIDEO_DECODERS", "0"), ("MAESTRO_VIDEO_DECODERS", "two"),
+                            ("MAESTRO_VIDEO_DECODERS_TOTAL", "0"), ("MAESTRO_VIDEO_DECODER_MEMORY", "-1"),
+                            ("MAESTRO_VIDEO_DECODER_MEMORY", "4G"),
+                            ("MAESTRO_VIDEO_DECODER_TIMEOUT", "0"), ("MAESTRO_VIDEO_DECODER_TIMEOUT", "inf"),
+                            ("MAESTRO_VIDEO_DECODER_TIMEOUT", "soon"), ("MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT", "0"),
+                            ("MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT", "nan"), ("MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT", "-1")):
+            try:
+                maestro_users.settings_from_environment(homes_environment(**base, **{name: value}))
+            except maestro_users.SettingsError as error:
+                assert str(error).startswith(f"{name} is {value!r}"), error
+            else:
+                raise AssertionError(f"{name}={value} was accepted")
+
+
+@contextlib.contextmanager
+def decoder_homes(**environment):
+    """Homes of alice and bob outside the temporary folder, alice's clip.avi, the settings of environment and the
+    hooks of Maestro installed, as homes_opencv_decodes_in_a_process_of_its_own sets them up; yields cv2,
+    maestro_users and alice's folder, and puts back the decoder command and the settings."""
+    import cv2
+
+    import maestro_users
+
+    maestro_users.bind_opencv(cv2)
+    original, previous = maestro_users.VIDEO_DECODER, maestro_users._hooks.get("settings")
+    with tempfile.TemporaryDirectory(dir="/state") as directory:
+        homes, folders = homes_tree(directory, "alice", "bob")
+        (folders["alice"] / "clip.avi").write_bytes(uncompressed_avi(24, -16))
+        app = Path(os.path.realpath(directory)) / "app"
+        app.mkdir()
+        settings = maestro_users.settings_from_environment(homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24", **environment))
+        maestro_users.install_hooks(settings, str(app))
+        maestro_users._decoder_slots.clear()
+        try:
+            yield cv2, maestro_users, folders["alice"]
+        finally:
+            maestro_users.VIDEO_DECODER = original
+            maestro_users._hooks["settings"] = previous
+            maestro_users._decoder_slots.clear()
+
+
+def on_the_server_loop(maestro_users, work):
+    """The result of work, called in a coroutine on a loop recorded as the server's event loop."""
+    async def served():
+        maestro_users._server_loops.add(asyncio.get_running_loop())
+        try:
+            return work()
+        finally:
+            maestro_users._server_loops.discard(asyncio.get_running_loop())
+
+    return asyncio.run(served())
+
+
+def decoder_left(maestro_users, child):
+    """Wait up to 10 seconds for child to leave the list of decoders and for every decoder slot to be free; True
+    where all of that happened and child ended."""
+    def done():
+        return child not in maestro_users._decoders and all(
+            slot._value == slot._initial_value for slot in list(maestro_users._decoder_slots.values()))
+
+    deadline = time.monotonic() + 10
+    while not done() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return done() and process_ended(child.pid)
+
+
+@check("homes_opencv_a_capture_freed_under_the_lock_of_the_decoders_ends_its_decoder")
+def _():
+    # the garbage collector may free a capture in a thread that holds the lock of the decoders (B21)
+    with decoder_homes() as (cv2, maestro_users, alice):
+        holder = [cv2.VideoCapture(str(alice / "clip.avi"))]
+        child = holder[0]._child
+
+        def drop():
+            maestro_users._decoders_lock.acquire()
+            try:
+                holder.clear()
+            finally:
+                try:
+                    maestro_users._decoders_lock.release()
+                except RuntimeError:
+                    # the check released the lock to end the wait
+                    pass
+
+        dropping = threading.Thread(target=drop, daemon=True)
+        dropping.start()
+        dropping.join(10)
+        if dropping.is_alive():
+            # a plain Lock may be released by another thread, so the process running the checks goes on
+            maestro_users._decoders_lock.release()
+            dropping.join(10)
+            raise AssertionError("a capture freed under the lock of the decoders waited for that lock")
+        assert decoder_left(maestro_users, child), "the decoder of the freed capture did not end"
+
+
+@check("homes_opencv_a_capture_on_the_server_loop_takes_the_loop_timeout")
+def _():
+    # on the server's event loop, a capture takes at most MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT seconds in all, its start
+    # and every call together, whatever MAESTRO_VIDEO_DECODER_TIMEOUT allows (B24)
+    with decoder_homes(MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT="1") as (cv2, maestro_users, alice):
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "slow"]
+        children = []
+
+        def slow():
+            started = time.monotonic()
+            try:
+                capture = cv2.VideoCapture(str(alice / "clip.avi"))
+                children.append(capture._child)
+                for _ in range(10):
+                    capture.get(cv2.CAP_PROP_FRAME_WIDTH)
+            except maestro_users.VideoDecoderEnded as error:
+                return time.monotonic() - started, str(error)
+            raise AssertionError("a slow decoder answered ten calls on the server's event loop")
+
+        took, ended = on_the_server_loop(maestro_users, slow)
+        assert 0.8 < took < 2.0, (took, ended)
+        assert re.fullmatch(r"Video decoder ended: clip\.avi could not be read \(it (did not answer|took no "
+                            r"request) within 1 s\)", ended), ended
+        assert decoder_left(maestro_users, children[0]), maestro_users._decoders
+
+
+@check("homes_opencv_release_on_the_server_loop_returns_before_its_decoder_ends")
+def _():
+    # on that loop, release returns before the decoder ends, which a thread of its own waits for: this decoder ends 2
+    # seconds after the end of its requests
+    with decoder_homes() as (cv2, maestro_users, alice):
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "linger"]
+
+        def released():
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            child = capture._child
+            started = time.monotonic()
+            capture.release()
+            return child, time.monotonic() - started, child.returncode
+
+        child, took, code = on_the_server_loop(maestro_users, released)
+        assert took < 0.5 and code is None, f"release on the server's event loop took {took:.1f} s, exit status {code}"
+        assert decoder_left(maestro_users, child) and child.returncode == 0, child.returncode
+
+
+@check("homes_opencv_the_log_names_a_link_without_its_credentials")
+def _():
+    # the log line names a link without its user, password, query and fragment, which may carry a token (B23)
+    with decoder_homes(MAESTRO_VIDEO_DECODER_TIMEOUT="1") as (cv2, maestro_users, alice):
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "sleep"]
+        printed = io.StringIO()
+        capture = cv2.VideoCapture()
+        with contextlib.redirect_stdout(printed):
+            assert capture.open("https://alice:s3cret@example.invalid:8443/clip.mp4?token=t0ken#start")
+            try:
+                capture.read()
+            except maestro_users.VideoDecoderEnded as error:
+                ended = str(error)
+            else:
+                raise AssertionError("the capture of the link read a frame")
+        assert not re.search(r"alice|s3cret|t0ken|start", printed.getvalue()), printed.getvalue()
+        assert "for https://example.invalid:8443/clip.mp4 ended in" in printed.getvalue(), printed.getvalue()
+        assert ended == "Video decoder ended: clip.mp4 could not be read (it did not answer within 1 s)", ended
+
+
+@check("homes_opencv_the_log_names_a_local_path_with_a_colon_and_slashes_as_it_is")
+def _():
+    # a local path that holds «://» is no link, so the log names it as it is
+    with decoder_homes(MAESTRO_VIDEO_DECODER_TIMEOUT="1") as (cv2, maestro_users, alice):
+        (alice / "odd:").mkdir()
+        (alice / "odd:" / "clip.avi").write_bytes(uncompressed_avi(24, -16))
+        path = f"{alice}/odd://clip.avi"
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "sleep"]
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            capture = cv2.VideoCapture(path)
+            try:
+                capture.read()
+            except maestro_users.VideoDecoderEnded as error:
+                ended = str(error)
+            else:
+                raise AssertionError("the capture read a frame")
+        assert f"for {path} ended in work outside a request or job: it did not answer within 1 s" \
+            in printed.getvalue(), printed.getvalue()
+        assert ended == "Video decoder ended: clip.avi could not be read (it did not answer within 1 s)", ended
+
+
+@check("homes_opencv_the_decoder_cuts_an_error_text_to_4096_bytes")
+def _():
+    # the decoder cuts an error text of OpenCV to the 4096 bytes Maestro takes, at a whole character
+    import struct
+
+    import maestro_users
+    import maestro_video_decoder
+
+    answer = maestro_video_decoder.text(1, "é" * 3000)
+    status, kind, length = struct.unpack_from("<BBI", answer)
+    assert (status, kind) == (1, maestro_users.ANSWER_TEXT), (status, kind)
+    assert length <= maestro_users.TEXT_MAX_BYTES, f"the decoder answered a text of {length} bytes"
+    assert answer[6:].decode("utf-8") == "é" * (length // 2) and len(answer) == 6 + length, length
+
+
+@check("homes_the_memory_of_a_video_decoder_must_fit_its_need_and_setrlimit")
+def _():
+    import maestro_users
+
+    # an address space a decoder cannot work with stops the start with the measured need: 4 meant as GiB, one below the
+    # need, and one past the limit setrlimit takes (B25)
+    with tempfile.TemporaryDirectory() as directory:
+        base = {"MAESTRO_HOMES": directory, "MAESTRO_TRUSTED_PROXIES": "10.0.1.0/24"}
+        for value in ("4", "1599", str((((1 << 63) - 1) >> 20) + 1)):
+            try:
+                maestro_users.settings_from_environment(homes_environment(**base, MAESTRO_VIDEO_DECODER_MEMORY=value))
+            except maestro_users.SettingsError as error:
+                assert str(error).startswith(f"MAESTRO_VIDEO_DECODER_MEMORY is {value!r}; a video decoder needs at "
+                                             "least 1600 MiB of address space"), error
+            else:
+                raise AssertionError(f"MAESTRO_VIDEO_DECODER_MEMORY={value} was accepted")
+
+
+@check("homes_opencv_a_capture_opened_again_on_the_server_loop_gets_the_whole_loop_timeout")
+def _():
+    # each decoder of a capture on the server's event loop starts a new MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT: a decoder
+    # that answers each call after 1 second uses more than 2 of its 3 seconds for an open and a release, and the next
+    # open takes more than another second
+    with decoder_homes(MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT="3", MAESTRO_VIDEO_DECODER_TIMEOUT="3") as (
+            cv2, maestro_users, alice):
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "slower"]
+
+        def opened_again():
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            capture.release()
+            try:
+                assert capture.open(str(alice / "clip.avi"))
+            except maestro_users.VideoDecoderEnded as error:
+                raise AssertionError(f"the capture opened again had used its loop timeout: {error}") from None
+            child = capture._child
+            capture.release()
+            return child
+
+        assert decoder_left(maestro_users, on_the_server_loop(maestro_users, opened_again))
+
+        # so does the open after a start that took the whole loop timeout; a thread that takes no request stands in
+        # for one that hangs
+        def opened_after_a_failed_start():
+            capture = cv2.VideoCapture()
+            original_spawner = dict(maestro_users._spawner)
+            stuck = threading.Thread(target=time.sleep, args=(5,), daemon=True)
+            stuck.start()
+            maestro_users._spawner.update(thread=stuck, requests=queue.SimpleQueue())
+            try:
+                capture.open(str(alice / "clip.avi"))
+            except maestro_users.VideoDecoderEnded as error:
+                assert str(error) == "Video decoder ended: clip.avi could not be read (it did not start within 3 s)", \
+                    error
+            else:
+                raise AssertionError("a capture opened without a thread that starts decoders")
+            finally:
+                maestro_users._spawner.update(original_spawner)
+            try:
+                assert capture.open(str(alice / "clip.avi"))
+            except maestro_users.VideoDecoderEnded as error:
+                raise AssertionError(f"the capture opened after a failed start had used its loop timeout: {error}") \
+                    from None
+            child = capture._child
+            capture.release()
+            return child
+
+        assert decoder_left(maestro_users, on_the_server_loop(maestro_users, opened_after_a_failed_start))
+
+
+@check("homes_opencv_a_failed_capture_on_the_server_loop_does_not_wait_for_its_decoder")
+def _():
+    # on the server's event loop, a capture whose decoder fails returns at once and a thread waits for the decoder:
+    # the kernel ends a decoder in an uninterruptible read, such as of a hung network file system, only when that read
+    # returns, which a wait that takes 3 seconds stands for here
+    with decoder_homes(MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT="2") as (cv2, maestro_users, alice):
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "kind"]
+
+        def failed():
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            child = capture._child
+            wait = child.wait
+
+            def stuck(timeout=None):
+                time.sleep(3)
+                return wait(timeout)
+
+            child.wait = stuck
+            started = time.monotonic()
+            try:
+                capture.read()
+            except maestro_users.VideoDecoderEnded as error:
+                return child, time.monotonic() - started, str(error)
+            raise AssertionError("the capture took the answer of the wrong kind")
+
+        child, took, ended = on_the_server_loop(maestro_users, failed)
+        assert took < 2.0, f"the failed capture waited {took:.1f} s for its decoder on the server's event loop"
+        assert ended == "Video decoder ended: clip.avi could not be read (it answered read with the status 0 and " \
+                        "the kind 2)", ended
+        assert decoder_left(maestro_users, child), maestro_users._decoders
+        # a decoder that closed its answers and does not end is waited for at most for what is left of the loop
+        # timeout, then ended by that thread
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "close"]
+
+        def closed():
+            capture = cv2.VideoCapture(str(alice / "clip.avi"))
+            child = capture._child
+            started = time.monotonic()
+            try:
+                capture.read()
+            except maestro_users.VideoDecoderEnded as error:
+                return child, time.monotonic() - started, str(error)
+            raise AssertionError("the capture read a frame from a decoder that ended its answers")
+
+        child, took, ended = on_the_server_loop(maestro_users, closed)
+        assert took < 3.5, f"the failed capture waited {took:.1f} s for its decoder on the server's event loop"
+        assert ended == "Video decoder ended: clip.avi could not be read (it ended)", ended
+        assert decoder_left(maestro_users, child), maestro_users._decoders
+        # a decoder that ends on its own within that time is waited for there, so the error names its exit status
+        maestro_users.VIDEO_DECODER = [sys.executable, "-I", "-c", FAKE_DECODER, "exit"]
+        child, took, ended = on_the_server_loop(maestro_users, closed)
+        assert ended == "Video decoder ended: clip.avi could not be read (it ended with the exit status 3)", ended
+        assert took < 2.0 and child.returncode == 3, (took, child.returncode)
+        assert decoder_left(maestro_users, child), maestro_users._decoders
 
 
 @check("homes_threads_and_pools_run_as_their_user")

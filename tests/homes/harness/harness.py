@@ -117,8 +117,21 @@ WGP.save_path = WGP.image_save_path = WGP.audio_save_path = WGP.server_config.ge
 WGP.server_config_filename = str(config_file)
 # the file locator: no model folder of a linked install
 WGP.fl = types.SimpleNamespace(is_protected_path=lambda path: False)
-# every model type the request names is a model of the engine
-WGP.get_model_def = lambda model_type: {"name": model_type} if model_type else None
+def model_def(model_type):
+    """Every model type the request names is a model of the engine. The batch Outpaint asks for its model in its
+    route, which install() runs off the server's event loop; asked on that loop, it answers 409, so every Outpaint
+    test fails where install() leaves the route there."""
+    if model_type == "outpaint" and homes is not None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop in maestro_users._server_loops:
+            raise HTTPException(409, "the batch Outpaint ran on the server's event loop")
+    return {"name": model_type} if model_type else None
+
+
+WGP.get_model_def = model_def
 # no prompt enhancer without an engine
 WGP.process_prompt_enhancer = lambda model_def, *args, model_type="", **kwargs: None
 sys.modules["wgp"] = WGP

@@ -3,6 +3,8 @@
 maestro_serve.py puts UserScope in front of Maestro and calls install(); README.md › Per-user homes describes
 what a user reaches.
 """
+import asyncio
+import atexit
 import builtins
 import contextvars
 import copy
@@ -15,20 +17,26 @@ import io
 import ipaddress
 import itertools
 import json
+import math
 import os
 import pathlib
 import posixpath
+import queue
 import re
+import select
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlsplit
 
@@ -40,9 +48,26 @@ USER_HEADER_VARIABLE = "MAESTRO_USER_HEADER"
 TRUSTED_PROXIES_VARIABLE = "MAESTRO_TRUSTED_PROXIES"
 NETWORK_USERS_VARIABLE = "MAESTRO_NETWORK_USERS"
 QUEUE_DIR_VARIABLE = "MAESTRO_QUEUE_DIR"
+VIDEO_DECODERS_VARIABLE = "MAESTRO_VIDEO_DECODERS"
+VIDEO_DECODERS_TOTAL_VARIABLE = "MAESTRO_VIDEO_DECODERS_TOTAL"
+VIDEO_DECODER_TIMEOUT_VARIABLE = "MAESTRO_VIDEO_DECODER_TIMEOUT"
+VIDEO_DECODER_LOOP_TIMEOUT_VARIABLE = "MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT"
+VIDEO_DECODER_MEMORY_VARIABLE = "MAESTRO_VIDEO_DECODER_MEMORY"
 DEFAULT_HOME_SUBDIR = "ai/maestro"
 DEFAULT_USER_HEADER = "X-authentik-username"
 DEFAULT_QUEUE_DIR = "/queue"
+DEFAULT_VIDEO_DECODERS = 4
+DEFAULT_VIDEO_DECODERS_TOTAL = 16
+DEFAULT_VIDEO_DECODER_TIMEOUT = 120.0
+# seconds a capture on the server's event loop takes in all, its start and every call together, while every user
+# waits for that loop
+DEFAULT_VIDEO_DECODER_LOOP_TIMEOUT = 5.0
+# MiB of address space of one decoder process: Python, OpenCV and FFmpeg, and the largest frame it sends
+DEFAULT_VIDEO_DECODER_MEMORY = 4096
+# the least a decoder works with: it reached 1538 to 1594 MiB of address space after one frame of 1280x720 on 16
+# CPUs (npm run test:image, 2026-12-19); and the most setrlimit takes, in bytes a signed 64-bit number
+VIDEO_DECODER_MEMORY_MIN = 1600
+VIDEO_DECODER_MEMORY_MAX = ((1 << 63) - 1) >> 20
 USER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]*")
 # the settings of wgp_config.json that name where Maestro writes outputs
 OUTPUT_KEYS = frozenset({"save_path", "image_save_path", "audio_save_path"})
@@ -234,6 +259,8 @@ current_home = contextvars.ContextVar("maestro_user_home", default=None)
 current_state = contextvars.ContextVar("maestro_user_state", default=None)
 # the paths the request of the context names, as written and as absolute paths
 current_requested = contextvars.ContextVar("maestro_user_requested", default=frozenset())
+# the request or the job of the current context, which a log line names: "request POST /api/v1/...", "job <id>"
+current_work = contextvars.ContextVar("maestro_user_work", default=None)
 # set while the audit hook resolves a path, so the path mapping stays off
 _suspended = contextvars.ContextVar("maestro_users_suspended", default=False)
 # set while shutil.rmtree removes a tree whose top the audit hook checked: it
@@ -272,6 +299,14 @@ class Settings:
     trusted_proxies: tuple
     network_users: tuple
     queue_dir: str
+    # how many video decoders of OpenCV one user and all users together have running at the same time, how many
+    # seconds one of them has to start or to answer a call, how many seconds a capture on the server's event loop
+    # takes in all, and how many MiB of address space a decoder gets
+    video_decoders: int = DEFAULT_VIDEO_DECODERS
+    video_decoders_total: int = DEFAULT_VIDEO_DECODERS_TOTAL
+    video_decoder_timeout: float = DEFAULT_VIDEO_DECODER_TIMEOUT
+    video_decoder_memory: int = DEFAULT_VIDEO_DECODER_MEMORY
+    video_decoder_loop_timeout: float = DEFAULT_VIDEO_DECODER_LOOP_TIMEOUT
 
     def home_path(self, user):
         return os.path.join(self.homes, user, *self.home_subdir)
@@ -352,10 +387,49 @@ def settings_from_environment(environ=None):
     queue = environ.get(QUEUE_DIR_VARIABLE, "").strip() or DEFAULT_QUEUE_DIR
     if not os.path.isabs(queue):
         raise SettingsError(f"{QUEUE_DIR_VARIABLE} is {queue!r}; it must be an absolute path, such as /queue")
+    decoders = whole_setting(environ, VIDEO_DECODERS_VARIABLE, DEFAULT_VIDEO_DECODERS)
+    decoders_total = whole_setting(environ, VIDEO_DECODERS_TOTAL_VARIABLE, DEFAULT_VIDEO_DECODERS_TOTAL)
+    memory = whole_setting(environ, VIDEO_DECODER_MEMORY_VARIABLE, DEFAULT_VIDEO_DECODER_MEMORY)
+    if not VIDEO_DECODER_MEMORY_MIN <= memory <= VIDEO_DECODER_MEMORY_MAX:
+        raise SettingsError(f"{VIDEO_DECODER_MEMORY_VARIABLE} is {environ.get(VIDEO_DECODER_MEMORY_VARIABLE)!r}; a "
+                            f"video decoder needs at least {VIDEO_DECODER_MEMORY_MIN} MiB of address space (measured: "
+                            "1594 MiB after one frame of 1280x720 on 16 CPUs), and setrlimit takes at most "
+                            f"{VIDEO_DECODER_MEMORY_MAX} MiB; give a whole number of MiB, such as "
+                            f"{DEFAULT_VIDEO_DECODER_MEMORY}")
+    timeout = seconds_setting(environ, VIDEO_DECODER_TIMEOUT_VARIABLE, DEFAULT_VIDEO_DECODER_TIMEOUT)
+    loop_timeout = seconds_setting(environ, VIDEO_DECODER_LOOP_TIMEOUT_VARIABLE, DEFAULT_VIDEO_DECODER_LOOP_TIMEOUT)
     return Settings(
         homes=os.path.realpath(homes), home_subdir=subdir, user_header=header.lower(),
         trusted_proxies=trusted, network_users=users, queue_dir=queue,
+        video_decoders=decoders, video_decoders_total=decoders_total, video_decoder_timeout=timeout,
+        video_decoder_memory=memory, video_decoder_loop_timeout=loop_timeout,
     )
+
+
+def seconds_setting(environ, variable, default):
+    """The finite number of seconds above 0 in variable of environ, default where it is unset or empty."""
+    value = environ.get(variable, "").strip()
+    try:
+        seconds = float(value) if value else default
+    except ValueError:
+        seconds = 0.0
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise SettingsError(f"{variable} is {environ.get(variable)!r}; it must be a number of seconds above 0, such "
+                            f"as {default:g}")
+    return seconds
+
+
+def whole_setting(environ, variable, default):
+    """The whole number of at least 1 in variable of environ, default where it is unset or empty."""
+    value = environ.get(variable, "").strip()
+    try:
+        number = int(value) if value else default
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise SettingsError(f"{variable} is {environ.get(variable)!r}; it must be a whole number of at least 1, "
+                            f"such as {default}")
+    return number
 
 
 def peer_address(scope):
@@ -574,6 +648,20 @@ def bound(function, owner):
         if user is None or user == current_user.get():
             return function(*args, **kwargs)
         return run_as(user, function, *args, **kwargs)
+
+    return run
+
+
+def at_work(function):
+    """function(job_id, ...), with "job <job_id>" as the work of its context, which a log line names."""
+
+    @functools.wraps(function)
+    def run(*args, **kwargs):
+        token = current_work.set(f"job {args[0] if args else kwargs.get('job_id')}")
+        try:
+            return function(*args, **kwargs)
+        finally:
+            current_work.reset(token)
 
     return run
 
@@ -869,6 +957,8 @@ class UserScope:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
+        # the server's event loop, on which a video decoder neither waits for a slot nor for its end
+        _server_loops.add(asyncio.get_running_loop())
         peer = peer_address(scope)
         if health_request(scope, peer):
             await self.app(scope, receive, send)
@@ -895,9 +985,11 @@ class UserScope:
                 return
             tokens = enter(user, home, state)
             token = current_requested.set(with_absolute_paths(requested.paths))
+            work = current_work.set(f"request {scope.get('method', 'WEBSOCKET')} {route_path(scope)}")
             try:
                 await self.app(scope, requested.replay if scope["type"] == "http" else receive, private_cache(send))
             finally:
+                current_work.reset(work)
                 current_requested.reset(token)
                 leave(tokens)
         finally:
@@ -2277,40 +2369,583 @@ def refuse_bottom_up_avi(source):
                            "choose it again")
 
 
-def bind_opencv(cv2):
-    """cv2.VideoCapture refuses an AVI of uncompressed 24-bit rows from the bottom, on which the image's OpenCV
-    corrupts its heap and ends Maestro's process for every user (BUGS.md › B20); upstream calls it through the
-    module attribute, so the replacement reaches every caller. Any other source opens as before.
+class VideoDecoderEnded(RuntimeError):
+    """The decoder process of a capture ended, answered nothing within the timeout or answered what the protocol does
+    not allow; the capture reads nothing more, so no job ends a video early as if it were complete."""
 
-    The replacement holds an OpenCV capture and passes every other attribute on to it. A subclass of OpenCV's type
-    is no option: OpenCV 4.13 corrupts the heap when it frees an instance of any Python subclass, even an empty one
-    that never opened a file (measured in the image). So the static cv2.VideoCapture.waitAny, the one native function
-    that takes captures, is not reached through the replacement; no Python file in the image calls it (measured)."""
+
+# the decoder of one capture: maestro_video_decoder.py beside this module, run by Maestro's Python without the
+# environment variables of Python and without the folder of the script on its path; the process id of Maestro
+# follows when it starts
+VIDEO_DECODER = [sys.executable, "-I", _REAL_JOIN(os.path.dirname(os.path.abspath(__file__)), "maestro_video_decoder.py")]
+# the variables of Maestro's environment a decoder gets: the program path, the language, and the proxies and the
+# options of OpenCV, with which FFmpeg opens a link; no key of a server or a provider
+VIDEO_DECODER_VARIABLES = frozenset({"PATH", "LANG", "LC_ALL", "TZ", "NO_PROXY", "no_proxy", *PROXY_VARIABLES})
+VIDEO_DECODER_PREFIXES = ("OPENCV_",)
+# set for every decoder: OpenBLAS of numpy reserves address space per thread, which the decoder does not use
+VIDEO_DECODER_FIXED = {"OPENBLAS_NUM_THREADS": "1"}
+# the kinds of the answers of maestro_video_decoder.py
+ANSWER_NONE, ANSWER_BOOL, ANSWER_FLOAT, ANSWER_FRAME, ANSWER_TEXT = range(5)
+# what a frame of a decoder may be; anything else counts as a decoder that ended. The largest frame is one of 8K
+# (8192x4320) with 3 channels of float32, about 405 MiB
+FRAME_DTYPES = {1: "uint8", 2: "uint16", 3: "float32"}
+FRAME_MAX_SIDE = 1 << 16
+FRAME_MAX_CHANNELS = 4
+FRAME_MAX_BYTES = 8192 * 4320 * 3 * 4
+TEXT_MAX_BYTES = 4096
+# how long a released decoder has to end on its own before it is ended
+VIDEO_DECODER_EXIT_SECONDS = 5
+
+_decoders = set()
+_decoders_lock = threading.Lock()
+_decoder_slots = {}
+_spawner = {"requests": None, "thread": None}
+_server_loops = set()
+# the decoders and slots of captures freed without release; SimpleQueue.put is reentrant, as Python documents it
+# for __del__, so the garbage collector may call it in any thread, one that holds _decoders_lock included
+_dropped = queue.SimpleQueue()
+
+
+class _DecoderFailure(Exception):
+    """Why a decoder counts as ended; ended is True where its process ended on its own."""
+
+    def __init__(self, reason, ended=False):
+        super().__init__(reason)
+        self.ended = ended
+
+
+def decoder_environment(environ=None):
+    """The environment of a decoder: the variables of VIDEO_DECODER_VARIABLES and VIDEO_DECODER_PREFIXES of environ,
+    and VIDEO_DECODER_FIXED."""
+    environ = os.environ if environ is None else environ
+    return {**{name: value for name, value in environ.items()
+               if name in VIDEO_DECODER_VARIABLES or name.startswith(VIDEO_DECODER_PREFIXES)}, **VIDEO_DECODER_FIXED}
+
+
+def _decoder_setting(name, default):
+    return getattr(_hooks["settings"], name, default)
+
+
+def _source_for_log(source):
+    """source as a log line and an error name it: a link without its user, password, query and fragment, which may
+    carry a token; a path as it is."""
+    if isinstance(source, (bytes, os.PathLike)):
+        source = os.fsdecode(source)
+    if not isinstance(source, str) or "://" not in source:
+        return source
+    try:
+        parts = urlsplit(source)
+        if not parts.scheme:
+            # a local path that holds «://»
+            return source
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        return "a link Maestro cannot read"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{f':{port}' if port else ''}{parts.path}"
+
+
+def _start_decoders(requests):
+    """The thread that starts every decoder: the kernel ends a decoder when the thread that started it ends
+    (PR_SET_PDEATHSIG), and this one lives as long as Maestro's process. Each start runs in the context of its
+    caller, so _popen_init confines the decoder of a user with his Landlock ruleset."""
+    while True:
+        request = requests.get()
+        if request is None:
+            # the end of the thread, which the next start replaces
+            return
+        context, command, env, future = request
+        if not future.set_running_or_notify_cancel():
+            continue
+        try:
+            future.set_result(context.run(subprocess.Popen, command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          env=env, bufsize=0, close_fds=True))
+        except BaseException as error:
+            future.set_exception(error)
+
+
+def _end_late_decoder(future):
+    """End a decoder that started after its caller stopped waiting for it."""
+    if future.cancelled() or future.exception() is not None:
+        return
+    child = future.result()
+    child.kill()
+    child.wait()
+    for stream in (child.stdin, child.stdout):
+        stream.close()
+
+
+def _started_decoder(seconds, wait=None):
+    """A new decoder process, started from the thread of _start_decoders in the context of the caller; a thread
+    that ended is replaced, and a start that takes longer than wait, by default seconds, raises _DecoderFailure,
+    which names seconds."""
+    with _decoders_lock:
+        thread = _spawner["thread"]
+        if thread is None or not thread.is_alive():
+            requests = queue.SimpleQueue()
+            thread = threading.Thread(target=_start_decoders, args=(requests,), name="maestro-video-decoders",
+                                      daemon=True)
+            thread.start()
+            _spawner.update(requests=requests, thread=thread)
+        requests = _spawner["requests"]
+    future = Future()
+    memory = _decoder_setting("video_decoder_memory", DEFAULT_VIDEO_DECODER_MEMORY) << 20
+    # options, so the check of the paths a program of a user names does not take a number for a file
+    requests.put((contextvars.copy_context(), [*VIDEO_DECODER, f"--parent={os.getpid()}", f"--memory={memory}"],
+                  decoder_environment(), future))
+    try:
+        return future.result(seconds if wait is None else wait)
+    except FutureTimeout:
+        if not future.cancel():
+            future.add_done_callback(_end_late_decoder)
+        raise _DecoderFailure(f"it did not start within {seconds:g} s") from None
+
+
+def _decoder_slots_for(user):
+    """The semaphores that limit the decoders of user, or of Maestro's own work where user is None, and of all
+    users together."""
+    with _decoders_lock:
+        for key, setting, default in ((("user", user), "video_decoders", DEFAULT_VIDEO_DECODERS),
+                                      (("total",), "video_decoders_total", DEFAULT_VIDEO_DECODERS_TOTAL)):
+            if key not in _decoder_slots:
+                _decoder_slots[key] = threading.BoundedSemaphore(_decoder_setting(setting, default))
+        return _decoder_slots[("user", user)], _decoder_slots[("total",)]
+
+
+def _on_event_loop():
+    """True on the server's event loop, which UserScope records."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return loop in _server_loops
+
+
+def _ended_decoder(child, slots, kill):
+    """End child, wait for it, close its pipes and free its slots; returns its exit status."""
+    try:
+        if kill:
+            child.kill()
+        else:
+            # the end of its requests ends a decoder; one that does not end in time is ended
+            child.stdin.close()
+            try:
+                child.wait(VIDEO_DECODER_EXIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        child.wait()
+    finally:
+        for stream in (child.stdin, child.stdout):
+            stream.close()
+        with _decoders_lock:
+            _decoders.discard(child)
+        for slot in slots:
+            slot.release()
+    return child.returncode
+
+
+def _end_logged(child, slots, kill):
+    """_ended_decoder in a thread, which logs what it cannot end."""
+    try:
+        _ended_decoder(child, slots, kill)
+    except Exception as error:
+        print(f"[maestro-users] the video decoder {child.pid} could not be ended: {error}", flush=True)
+
+
+def _end_in_thread(child, slots, kill):
+    """End child in a thread of its own, which waits for it and frees its slots, so a decoder the kernel cannot end
+    at once, such as one in a read of a hung network file system, holds up no other decoder. Where no thread can
+    start, such as at the limit of processes, the caller waits for it."""
+    if kill:
+        child.kill()
+    try:
+        threading.Thread(target=_end_logged, args=(child, slots, kill), name="maestro-video-decoder-end",
+                         daemon=True).start()
+    except RuntimeError:
+        _ended_decoder(child, slots, kill)
+
+
+def _end_dropped_decoders():
+    """The thread that hands each decoder of a capture freed without release, which _dropped holds, to a thread of
+    its own: freeing may run in a thread that holds _decoders_lock or starts a thread, so the capture itself takes
+    no lock and starts no thread."""
+    while True:
+        child, slots = _dropped.get()
+        try:
+            _end_in_thread(child, slots, True)
+        except Exception as error:
+            print(f"[maestro-users] the video decoder {child.pid} of a dropped capture could not be ended: {error}",
+                  flush=True)
+
+
+def _end_decoders():
+    """End every decoder that is still running when Maestro's process exits."""
+    with _decoders_lock:
+        children = list(_decoders)
+    for child in children:
+        child.kill()
+        child.wait()
+
+
+def _plain(value):
+    """A value of numpy, such as numpy.int64, as JSON writes it."""
+    item = getattr(value, "item", None)
+    if item is None:
+        raise TypeError(f"{type(value).__name__} is no argument of cv2.VideoCapture")
+    return item()
+
+
+def _received(descriptor, size, deadline, seconds):
+    """size bytes from descriptor into a bytearray, by deadline."""
+    buffer = bytearray(size)
+    view, done = memoryview(buffer), 0
+    poller = select.poll()
+    poller.register(descriptor, select.POLLIN)
+    while done < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DecoderFailure(f"it did not answer within {seconds:g} s")
+        if not poller.poll(math.ceil(remaining * 1000)):
+            continue
+        count = os.readv(descriptor, [view[done:]])
+        if count == 0:
+            raise _DecoderFailure("it ended", ended=True)
+        done += count
+    return buffer
+
+
+def _sent(descriptor, data, deadline, seconds):
+    """Write data to descriptor by deadline."""
+    view = memoryview(data)
+    poller = select.poll()
+    poller.register(descriptor, select.POLLOUT)
+    while view:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DecoderFailure(f"it took no request within {seconds:g} s")
+        if not poller.poll(math.ceil(remaining * 1000)):
+            continue
+        try:
+            view = view[os.write(descriptor, view):]
+        except BrokenPipeError:
+            raise _DecoderFailure("it ended", ended=True) from None
+
+
+def bind_opencv(cv2):
+    """cv2.VideoCapture decodes in a process of its own per capture, so a video on which the image's OpenCV corrupts
+    its memory ends that process, and Maestro's process keeps serving every user (BUGS.md › B20); upstream calls
+    it through the module attribute, so the replacement reaches every caller.
+
+    The replacement answers the methods of OpenCV's capture through maestro_video_decoder.py, which a user's
+    decoder runs under his Landlock ruleset with decoder_environment(). It trusts no answer: a frame of another
+    dtype, shape or length, a call without an answer within MAESTRO_VIDEO_DECODER_TIMEOUT and a decoder that ended
+    all end the decoder and raise VideoDecoderEnded, which names the video; the log names the user and the request
+    or the job. Each user runs at most MAESTRO_VIDEO_DECODERS decoders at the same time and all users together at
+    most MAESTRO_VIDEO_DECODERS_TOTAL, each with MAESTRO_VIDEO_DECODER_MEMORY MiB of address space. On the server's
+    event loop, a capture neither waits for a slot nor for the end of its decoder, and its start and all its calls
+    together take at most MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT seconds. A capture freed without release ends its
+    decoder through a thread of its own. An AVI of uncompressed 24-bit rows from the bottom is still refused before
+    it opens, with a message that says how to convert it.
+
+    A subclass of OpenCV's type is no option: OpenCV 4.13 corrupts the heap when it frees an instance of any Python
+    subclass, even an empty one that never opened a file (measured in the image). So the static
+    cv2.VideoCapture.waitAny, the one native function that takes captures, is not reached through the replacement;
+    no Python file in the image calls it (measured)."""
     original = cv2.VideoCapture
     if getattr(original, "maestro_refuses_bottom_up_avi", False):
         return
+    threading.Thread(target=_end_dropped_decoders, name="maestro-video-decoder-end", daemon=True).start()
 
     class VideoCapture:
         maestro_refuses_bottom_up_avi = True
 
         def __init__(self, *args, **kwargs):
-            # open takes the arguments of OpenCV's constructor, so an empty capture opened with them is the same
-            self._capture = original()
+            self._lock = threading.RLock()
+            self._child = self._slot = self._source = self._ended = self._user = self._loop_deadline = None
+            self._exceptions = False
             if args or kwargs:
                 self.open(*args, **kwargs)
 
         def open(self, *args, **kwargs):
-            refuse_bottom_up_avi(args[0] if args else kwargs.get("filename"))
-            return self._capture.open(*args, **kwargs)
+            source = args[0] if args else kwargs.get("filename", kwargs.get("index"))
+            refuse_bottom_up_avi(source)
+            args = [os.fsdecode(value) if isinstance(value, (bytes, os.PathLike)) else value for value in args]
+            kwargs = {key: os.fsdecode(value) if isinstance(value, (bytes, os.PathLike)) else value
+                      for key, value in kwargs.items()}
+            with self._lock:
+                self._ended = None
+                self._source = source
+                if self._child is None:
+                    self._start()
+                return self._ask("open", ANSWER_BOOL, args, kwargs)
 
-        def __getattr__(self, name):
-            # called only for a name the replacement lacks; _capture is missing only before __init__ set it
-            if name == "_capture":
-                raise AttributeError(name)
-            return getattr(self._capture, name)
+        def isOpened(self):  # noqa: N802, as OpenCV names it
+            with self._lock:
+                return self._child is not None and self._ended is None and self._ask("isOpened", ANSWER_BOOL)
+
+        def grab(self):
+            with self._lock:
+                return self._ask("grab", ANSWER_BOOL, unopened=False)
+
+        def get(self, prop_id):
+            with self._lock:
+                return self._ask("get", ANSWER_FLOAT, [prop_id], unopened=0.0)
+
+        def set(self, prop_id, value):
+            with self._lock:
+                return self._ask("set", ANSWER_BOOL, [prop_id, value], unopened=False)
+
+        def read(self, image=None):
+            with self._lock:
+                return self._frame(self._ask("read", ANSWER_FRAME, unopened=(False, None)), image)
+
+        def retrieve(self, image=None, flag=0):
+            with self._lock:
+                return self._frame(self._ask("retrieve", ANSWER_FRAME, [flag], unopened=(False, None)), image)
+
+        def getBackendName(self):  # noqa: N802, as OpenCV names it
+            with self._lock:
+                if self._child is None:
+                    raise cv2.error("the capture is not open, so it has no backend")
+                return self._ask("getBackendName", ANSWER_TEXT)
+
+        def setExceptionMode(self, enable):  # noqa: N802, as OpenCV names it
+            with self._lock:
+                self._exceptions = bool(enable)
+                if self._child is not None:
+                    self._ask("setExceptionMode", ANSWER_NONE, [self._exceptions])
+
+        def getExceptionMode(self):  # noqa: N802, as OpenCV names it
+            return self._exceptions
+
+        def release(self):
+            with self._lock:
+                self._ended = None
+                try:
+                    # OpenCV frees the buffers of the video in the decoder, where a video that corrupted its memory
+                    # ends it; release raises that as every other call does
+                    self._ask("release", ANSWER_NONE)
+                finally:
+                    self._stop(kill=False)
+
+        def __del__(self):
+            # the garbage collector may free a capture in a thread that holds _decoders_lock, so this takes no lock:
+            # it kills the decoder, and _end_dropped_decoders hands it to a thread that waits for it and frees its slots
+            try:
+                child, slots = self._child, self._slot
+                if child is None:
+                    return
+                self._child = self._slot = None
+                child.kill()
+                _dropped.put((child, slots))
+            except Exception:
+                # the interpreter is shutting down; _end_decoders ends what is left
+                pass
+
+        def _limited(self, seconds):
+            """How long the next step may wait and the seconds its failure names: seconds, or on the server's event
+            loop what is left of MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT for this capture where that is less."""
+            if not _on_event_loop():
+                return seconds, seconds
+            loop_seconds = _decoder_setting("video_decoder_loop_timeout", DEFAULT_VIDEO_DECODER_LOOP_TIMEOUT)
+            now = time.monotonic()
+            if self._loop_deadline is None:
+                self._loop_deadline = now + loop_seconds
+            left = max(0.0, self._loop_deadline - now)
+            return (left, loop_seconds) if left < seconds else (seconds, seconds)
+
+        def _start(self):
+            # each decoder starts a new MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT, also after a start that failed
+            self._loop_deadline = None
+            user = current_user.get()
+            own, total = _decoder_slots_for(user)
+            seconds = _decoder_setting("video_decoder_timeout", DEFAULT_VIDEO_DECODER_TIMEOUT)
+            # a capture on the server's event loop does not wait for a slot, so no other user waits for it
+            waits = not _on_event_loop()
+            # a semaphore takes a timeout only where it waits
+            timeout = seconds if waits else None
+            if not own.acquire(blocking=waits, timeout=timeout):
+                limit = _decoder_setting("video_decoders", DEFAULT_VIDEO_DECODERS)
+                videos = "1 video of yours is" if limit == 1 else f"{limit} videos of yours are"
+                raise VideoRefused(f"Video refused: {self._name()}: {videos} being read already; choose it again "
+                                   "when one of your jobs is done")
+            if not total.acquire(blocking=waits, timeout=timeout):
+                own.release()
+                limit = _decoder_setting("video_decoders_total", DEFAULT_VIDEO_DECODERS_TOTAL)
+                raise VideoRefused(f"Video refused: {self._name()}: Maestro is reading {limit} "
+                                   f"video{'' if limit == 1 else 's'} for all users already; choose it again later")
+            try:
+                wait, seconds = self._limited(seconds)
+                child = _started_decoder(seconds, wait)
+            except _DecoderFailure as failure:
+                own.release()
+                total.release()
+                self._ended = f"Video decoder ended: {self._name()} could not be read ({failure})"
+                print(f"[maestro-users] the video decoder of {user or 'Maestro'} for {_source_for_log(self._source)} "
+                      f"ended in {current_work.get() or 'work outside a request or job'}: {failure}", flush=True)
+                raise VideoDecoderEnded(self._ended) from None
+            except BaseException:
+                own.release()
+                total.release()
+                raise
+            self._child, self._slot, self._user = child, (own, total), user
+            with _decoders_lock:
+                _decoders.add(child)
+            if self._exceptions:
+                self._ask("setExceptionMode", ANSWER_NONE, [True])
+
+        def _stop(self, kill, wait=False):
+            """End the decoder, wait for it and free its slots; returns its exit status, or None without a decoder or
+            where a thread of its own ends it. On the server's event loop, such a thread ends every decoder, except
+            one that ended on its own within what is left of MAESTRO_VIDEO_DECODER_LOOP_TIMEOUT where wait is true:
+            the kernel ends a decoder in an uninterruptible read, such as of a hung network file system, only when
+            that read returns."""
+            child, slots = self._child, self._slot
+            if child is None:
+                return None
+            self._child = self._slot = None
+            if not _on_event_loop():
+                return _ended_decoder(child, slots, kill)
+            if wait and not kill:
+                try:
+                    child.wait(self._limited(VIDEO_DECODER_EXIT_SECONDS)[0])
+                except subprocess.TimeoutExpired:
+                    kill = True
+                except BaseException:
+                    _end_in_thread(child, slots, True)
+                    raise
+                else:
+                    return _ended_decoder(child, slots, False)
+            _end_in_thread(child, slots, kill)
+            return None
+
+        def _name(self):
+            source = self._source
+            if isinstance(source, (str, bytes, os.PathLike)):
+                return os.path.basename(_source_for_log(source))
+            return str(source)
+
+        def _fail(self, failure):
+            """End the decoder, mark the capture ended, log it and raise VideoDecoderEnded."""
+            # a decoder that ended on its own is waited for, so its exit status names the cause
+            code, reason = self._stop(kill=not failure.ended, wait=True), str(failure)
+            if failure.ended and code is not None and code < 0:
+                try:
+                    reason = f"{reason} by {signal.Signals(-code).name}"
+                except ValueError:
+                    reason = f"{reason} by signal {-code}"
+            elif failure.ended and code:
+                reason = f"{reason} with the exit status {code}"
+            self._ended = f"Video decoder ended: {self._name()} could not be read ({reason})"
+            print(f"[maestro-users] the video decoder of {self._user or 'Maestro'} for "
+                  f"{_source_for_log(self._source)} ended in {current_work.get() or 'work outside a request or job'}: "
+                  f"{reason}", flush=True)
+            raise VideoDecoderEnded(self._ended)
+
+        def _ask(self, op, kind, args=(), kwargs=None, unopened=None):
+            """The answer of the decoder to op, checked against kind; unopened without a decoder."""
+            if self._ended is not None:
+                raise VideoDecoderEnded(self._ended)
+            if self._child is None:
+                return unopened
+            request = json.dumps({"op": op, "args": list(args), "kwargs": kwargs or {}}, default=_plain).encode()
+            wait, seconds = self._limited(_decoder_setting("video_decoder_timeout", DEFAULT_VIDEO_DECODER_TIMEOUT))
+            deadline = time.monotonic() + wait
+            answers = self._child.stdout.fileno()
+            try:
+                _sent(self._child.stdin.fileno(), struct.pack("<I", len(request)) + request, deadline, seconds)
+                status, answered = struct.unpack("<BB", _received(answers, 2, deadline, seconds))
+                if status not in (0, 1) or answered != (kind if status == 0 else ANSWER_TEXT):
+                    raise _DecoderFailure(f"it answered {op} with the status {status} and the kind {answered}")
+                value = self._value(answered, answers, deadline, seconds)
+            except _DecoderFailure as failure:
+                self._fail(failure)
+            if status == 1:
+                raise cv2.error(value)
+            return value
+
+        def _value(self, kind, answers, deadline, seconds):
+            if kind == ANSWER_NONE:
+                return None
+            if kind == ANSWER_BOOL:
+                value = _received(answers, 1, deadline, seconds)[0]
+                if value > 1:
+                    raise _DecoderFailure(f"it answered the bool {value}")
+                return bool(value)
+            if kind == ANSWER_FLOAT:
+                return struct.unpack("<d", _received(answers, 8, deadline, seconds))[0]
+            if kind == ANSWER_TEXT:
+                (length,) = struct.unpack("<I", _received(answers, 4, deadline, seconds))
+                if length > TEXT_MAX_BYTES:
+                    raise _DecoderFailure(f"it answered a text of {length} bytes")
+                return bytes(_received(answers, length, deadline, seconds)).decode("utf-8", "replace")
+            read, present = _received(answers, 2, deadline, seconds)
+            if read > 1 or present > 1:
+                raise _DecoderFailure(f"it answered a frame with the flags {read} and {present}")
+            if not present:
+                return bool(read), None
+            dtype, dimensions, height, width, channels, length = struct.unpack(
+                "<BB3IQ", _received(answers, struct.calcsize("<BB3IQ"), deadline, seconds))
+            import numpy
+
+            if (dtype not in FRAME_DTYPES or dimensions not in (2, 3) or not 0 < height <= FRAME_MAX_SIDE
+                    or not 0 < width <= FRAME_MAX_SIDE or not 0 < channels <= FRAME_MAX_CHANNELS
+                    or dimensions == 2 and channels != 1
+                    or length != height * width * channels * numpy.dtype(FRAME_DTYPES[dtype]).itemsize
+                    or length > FRAME_MAX_BYTES):
+                raise _DecoderFailure(f"it answered a frame of the dtype {dtype}, {dimensions} dimensions, "
+                                      f"{height}x{width}x{channels} and {length} bytes")
+            shape = (height, width) if dimensions == 2 else (height, width, channels)
+            frame = numpy.frombuffer(_received(answers, length, deadline, seconds), FRAME_DTYPES[dtype]).reshape(shape)
+            return bool(read), frame
+
+        @staticmethod
+        def _frame(answer, image):
+            """answer as OpenCV returns it: into image where the caller gave one of the same shape and dtype."""
+            read, frame = answer
+            if frame is not None and image is not None and getattr(image, "shape", None) == frame.shape \
+                    and getattr(image, "dtype", None) == frame.dtype:
+                image[...] = frame
+                frame = image
+            return read, frame
 
     VideoCapture.__qualname__ = VideoCapture.__name__ = original.__name__
     cv2.VideoCapture = VideoCapture
+    atexit.register(_end_decoders)
+
+
+# the async routes of launch.py that open videos with OpenCV directly, on the server's event loop; each
+# reads nothing of its request but its JSON body
+OFF_LOOP_ROUTES = (("/api/v1/media-flow/outpaint", "POST"),)
+
+
+class _BodyRequest:
+    """The request of a route that reads only its JSON body, for the route in a loop of its own."""
+
+    def __init__(self, body):
+        self._body = body
+
+    async def json(self):
+        return self._body
+
+
+def off_loop(endpoint):
+    """endpoint, run with its JSON body in a thread with a loop of its own, in the context of the request, so the
+    server's event loop waits for none of its decoders to start, open or end."""
+    from fastapi import Request
+
+    @functools.wraps(endpoint)
+    async def run(request: Request):
+        body = await request.json()
+        return await asyncio.to_thread(asyncio.run, endpoint(_BodyRequest(body)))
+
+    return run
+
+
+def bind_off_loop_routes(api):
+    for path, method in OFF_LOOP_ROUTES:
+        replace_route(api, path, method, off_loop)
 
 
 def bind_character_thumbnails(library):
@@ -2473,7 +3108,7 @@ def bind_launch(namespace, config):
 
     owner = job_owner(namespace)
     for name in ("_run_generation", "_run_editor_export"):
-        namespace[name] = bound(namespace[name], owner)
+        namespace[name] = bound(at_work(namespace[name]), owner)
 
     # every job of a user is recorded in the journal; upstream stops at 10,000
     namespace["_agent_access_backend"].journal.max_entries = sys.maxsize
@@ -2902,6 +3537,7 @@ def install(launch, settings):
     import cv2
 
     bind_opencv(cv2)
+    bind_off_loop_routes(namespace["api"])
     editor_projects._escape_drawtext = drawtext_text
     bind_character_thumbnails(character_library)
     bind_sam(inpaint)

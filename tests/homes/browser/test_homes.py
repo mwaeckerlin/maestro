@@ -297,6 +297,28 @@ def test_a_video_opencv_reads_by_corrupting_its_memory_is_refused_and_maestro_ke
     assert own.status == 200 and len(own.json()["job_ids"]) == 1, own.text()
 
 
+def test_a_video_whose_decoder_ends_gets_no_job_and_maestro_keeps_answering(signed_in):
+    alice, bob = signed_in("alice"), signed_in("bob")
+    before = set(os.listdir(folder("alice")))
+
+    def outpaint(path):
+        return alice.post("/api/v1/media-flow/outpaint", data={
+            "files": [path], "margins_percent": [10, 10, 10, 10], "model_type": "outpaint"})
+
+    # crash.avi passes Maestro's check of the headers, and OpenCV corrupts its memory reading its frame: the decoder
+    # process of the job's capture ends when it releases the video, so the batch Outpaint queues no job for it, names
+    # the video in its errors and writes nothing
+    ended = outpaint(str(folder("alice") / "crash.avi"))
+    assert ended.status == 200 and ended.json()["job_ids"] == [], ended.text()
+    assert "Video decoder ended: crash.avi" in json.dumps(ended.json()["errors"]), ended.text()
+    assert set(os.listdir(folder("alice"))) == before, "the job wrote output of a video it could not read"
+    # Maestro's process still answers both users (listed requires 200), and her readable clip gets its job
+    listed(alice)
+    listed(bob)
+    own = outpaint(str(folder("alice") / "clip.avi"))
+    assert own.status == 200 and len(own.json()["job_ids"]) == 1, own.text()
+
+
 def test_a_clip_preview_of_the_editor_answers_the_user_who_opened_it_only(signed_in):
     alice, bob = signed_in("alice"), signed_in("bob")
     video = (folder("alice") / "clip.avi").read_bytes()

@@ -89,7 +89,8 @@ COPY app/maestro_serve.py app/maestro_serve.py
 # the language model calls of the API in worker threads, the song writer, the
 # prompt enhancement, the gate between generations and a change of the model,
 # the pre-download of models without checkpoint URLs, and the per-user homes
-COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/
+# with their video decoder, which reads a video in a process of its own
+COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/maestro_video_decoder.py app/
 RUN python3 /opt/maestro/bin/upstream-patch.py launch
 RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
 
