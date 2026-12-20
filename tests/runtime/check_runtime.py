@@ -611,6 +611,250 @@ def _():
         llm_service._provider, llm_service._remote_url, llm_service._api_key = "local", "", ""
 
 
+@check("llm_timeout_reaches_every_request_of_llm_service")
+def _():
+    # Every request of the image's llm_service to a chat completion address or
+    # to Anthropic waits as long as services.llm_timeout_seconds says: its
+    # source wraps each timeout, the four requests of generate and
+    # generate_streaming, remote and Anthropic, send the configured read
+    # timeout, the local llama-server starts with the same --timeout, and a
+    # provider that never answers, or stops in the middle of its answer, ends
+    # a song after the configured second in 504 song_writer.timeout with that
+    # second.
+    import ast
+    import socket
+    import threading
+
+    import requests
+
+    source = (APP / "services" / "llm_service.py").read_text(encoding="utf-8")
+    assert source.count('cmd += ["--timeout", _maestro_llm_timeout.server_timeout()]') == 1, \
+        "llama-server starts without the --timeout of the setting"
+    tree = ast.parse(source)
+    places = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "requests" and node.args):
+            continue
+        address = node.args[0]
+        if isinstance(address, ast.Constant) and isinstance(address.value, str):
+            text = address.value
+        elif isinstance(address, ast.JoinedStr):
+            text = "".join(part.value for part in address.values if isinstance(part, ast.Constant))
+        else:
+            continue
+        if text.endswith("/v1/chat/completions") or text.startswith("https://api.anthropic.com/v1/messages"):
+            timeouts = [keyword.value for keyword in node.keywords if keyword.arg == "timeout"]
+            wrapped = len(timeouts) == 1 and isinstance(timeouts[0], ast.Call) and ast.unparse(
+                timeouts[0].func) == "_maestro_llm_timeout.timeout"
+            places.append((node.lineno, wrapped))
+    assert len(places) >= 4, f"llm_service sends {len(places)} requests to the language model, expected at least four"
+    assert all(wrapped for _, wrapped in places), f"requests without the setting at lines {places}"
+
+    import maestro_llm_timeout
+    import maestro_song_writer as writer
+    from services import llm_service
+
+    sent = []
+
+    class Answer:
+        status_code, encoding, text = 200, "utf-8", ""
+
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    def post(url, json=None, timeout=None, stream=False, **options):
+        sent.append((url, bool(stream), timeout))
+        if stream:
+            raise requests.exceptions.ConnectionError("the stand-in provider does not stream")
+        if url.startswith("https://api.anthropic.com/"):
+            return Answer({"content": [{"type": "text", "text": "text"}], "stop_reason": "end_turn",
+                           "usage": {"input_tokens": 1, "output_tokens": 1}})
+        return Answer({"choices": [{"message": {"content": "text"}, "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    def parse(raw, instrumental):
+        return "", ""
+
+    original_post = requests.post
+    silent, stalling, done = socket.socket(), socket.socket(), threading.Event()
+    try:
+        maestro_llm_timeout.configure({"llm_timeout_seconds": 2400})
+        requests.post = post
+        for provider, options in (("remote", {"remote_url": "http://provider.invalid"}), ("anthropic", {})):
+            llm_service.load_model("chat", provider=provider, api_key="k", **options)
+            for call in (llm_service.generate, llm_service.generate_streaming):
+                try:
+                    call("a song", max_new_tokens=8)
+                except Exception:  # the stand-in does not stream; the request was sent
+                    pass
+            llm_service.unload_model()
+        requests.post = original_post
+        assert sorted({(url.split("/v1/")[-1], stream, timeout) for url, stream, timeout in sent}) == [
+            ("chat/completions", False, (10, 2400)), ("chat/completions", True, (10, 2400)),
+            ("messages", False, (600, 2400)), ("messages", True, (600, 2400)),
+        ], sent
+
+        # a provider that accepts the connection and never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        maestro_llm_timeout.configure({"llm_timeout_seconds": 1})
+        llm_service.load_model("chat", provider="remote", remote_url=f"http://127.0.0.1:{silent.getsockname()[1]}",
+                               api_key="k")
+        started = time.monotonic()
+        try:
+            writer.writer(writer.Choice("remote", "chat", "off", 64, 64, False), parse)(
+                prompt="a song", max_new_tokens=64)
+        except writer.SongWriterError as error:
+            failure = error
+        else:
+            raise AssertionError("a provider that never answered gave a song")
+        assert time.monotonic() - started < 30, "the request waited longer than the configured second"
+        assert failure.status_code == 504 and failure.code == "song_writer.timeout", failure.detail
+        assert failure.params == {"timeout_seconds": 1, "model": "chat", "reasoning": "off", "max_tokens": 64}, \
+            failure.params
+        assert "within 1 s" in failure.message, failure.message
+
+        # a provider that sends the start of its answer and then nothing more:
+        # urllib3 names no read timeout there, and the message names the setting
+        stalling.bind(("127.0.0.1", 0))
+        stalling.listen()
+
+        def stall():
+            connection, _ = stalling.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n"
+                                   b'{"choices": [')
+                done.wait(60)
+
+        server = threading.Thread(target=stall, daemon=True)
+        server.start()
+        llm_service.load_model("chat", provider="remote", remote_url=f"http://127.0.0.1:{stalling.getsockname()[1]}",
+                               api_key="k")
+        started = time.monotonic()
+        try:
+            writer.writer(writer.Choice("remote", "chat", "off", 64, 64, False), parse)(
+                prompt="a song", max_new_tokens=64)
+        except writer.SongWriterError as error:
+            failure = error
+        else:
+            raise AssertionError("a provider that stopped in its answer gave a song")
+        assert time.monotonic() - started < 30, "the stalled answer waited longer than the configured second"
+        assert failure.status_code == 504 and failure.code == "song_writer.timeout", failure.detail
+        assert failure.params["timeout_seconds"] == 1, failure.params
+        assert "within 1 s" in failure.message, failure.message
+    finally:
+        requests.post = original_post
+        done.set()
+        silent.close()
+        stalling.close()
+        llm_service.unload_model()
+        maestro_llm_timeout.configure({})
+        llm_service._provider, llm_service._remote_url, llm_service._api_key = "local", "", ""
+
+
+@check("gpu_values_survive_an_nvml_that_refuses_the_memory")
+def _():
+    # The SYSTEM panel and the performance plan of a job read get_live_stats
+    # of the image's services/live_stats.py, the classic interface reads
+    # shared/utils/stats.py. NVML of the NVIDIA GB10, whose GPU uses the
+    # memory of the system, refuses nvmlDeviceGetMemoryInfo with
+    # NVMLError_NotSupported while utilisation, temperature and power answer.
+    # No GB10 and no NVIDIA driver run on the runners or on the workstation,
+    # so a stand-in of pynvml answers for GPU 0 as NVML does there, and CUDA
+    # is set to run or not; both statistics run as the image ships them.
+    import importlib
+    import types
+
+    import torch
+
+    class NVMLError(Exception):
+        pass
+
+    class NVMLError_NotSupported(NVMLError):
+        pass
+
+    def not_supported(*arguments):
+        raise NVMLError_NotSupported("Not Supported")
+
+    def nvml(**answers):
+        """A stand-in of pynvml for GPU 0; a query without an answer raises NVMLError_NotSupported."""
+        module = types.ModuleType("pynvml")
+        module.NVMLError, module.NVMLError_NotSupported, module.NVML_TEMPERATURE_GPU = NVMLError, NVMLError_NotSupported, 0
+        module.nvmlInit = answers.pop("nvmlInit", lambda: None)
+        module.nvmlDeviceGetHandleByIndex = lambda index: "gpu-0"
+        for name in ("nvmlDeviceGetUtilizationRates", "nvmlDeviceGetMemoryInfo", "nvmlDeviceGetTemperature",
+                     "nvmlDeviceGetPowerUsage"):
+            setattr(module, name, answers.get(name, not_supported))
+        return module
+
+    gb10 = {"nvmlDeviceGetUtilizationRates": lambda handle: types.SimpleNamespace(gpu=96, memory=0),
+            "nvmlDeviceGetTemperature": lambda handle, sensor: 61,
+            "nvmlDeviceGetPowerUsage": lambda handle: 79000}
+    modules = ("pynvml", "services.live_stats", "shared.utils.stats", "maestro_gpu_stats")
+    saved = {name: sys.modules.get(name) for name in modules}
+    cuda = torch.cuda.is_initialized, torch.cuda.mem_get_info
+
+    def imported(name, stand_in):
+        sys.modules["pynvml"] = stand_in
+        for module in modules[1:]:
+            sys.modules.pop(module, None)
+        return importlib.import_module(name)
+
+    try:
+        # CUDA does not run: the memory of the system, as the RAM gauge shows it
+        torch.cuda.is_initialized = lambda: False
+        stats = imported("services.live_stats", nvml(**gb10)).get_live_stats()
+        gpu, ram = stats["gpu"], stats["ram"]
+        assert gpu["available"] is True, f"a GPU whose memory NVML refuses is reported as no GPU: {gpu}"
+        assert (gpu["percent"], gpu["compute_percent"], gpu["temperature_c"], gpu["power_w"]) == (96.0, 96.0, 61, 79.0), gpu
+        assert gpu["shared_memory"] == {"used_gb": ram["used_gb"], "total_gb": ram["total_gb"], "percent": ram["percent"],
+                                        "source": "system"}, gpu
+        # the performance plan reads vram_used_gb as the memory other processes hold; it stays upstream's 0
+        assert (gpu["vram_used_gb"], gpu["vram_total_gb"], gpu["vram_percent"]) == (0.0, 0.0, 0.0), gpu
+
+        # CUDA runs, as in Maestro on the GB10: its free and total memory
+        torch.cuda.is_initialized, torch.cuda.mem_get_info = lambda: True, lambda device=None: (80 * 1024 ** 3,
+                                                                                                120 * 1024 ** 3)
+        gpu = imported("services.live_stats", nvml(**gb10)).get_live_stats()["gpu"]
+        assert gpu["shared_memory"] == {"used_gb": 40.0, "total_gb": 120.0, "percent": 33.3, "source": "cuda"}, gpu
+        torch.cuda.is_initialized = lambda: False
+
+        # a GPU with memory of its own, whose NVML answers every query
+        own = types.SimpleNamespace(used=6 * 1024 ** 3, total=24 * 1024 ** 3, free=18 * 1024 ** 3)
+        gpu = imported("services.live_stats", nvml(**gb10, nvmlDeviceGetMemoryInfo=lambda handle: own)).get_live_stats()["gpu"]
+        assert (gpu["available"], gpu["vram_used_gb"], gpu["vram_total_gb"], gpu["vram_percent"]) == (True, 6.0, 24.0, 25.0), gpu
+        assert "shared_memory" not in gpu, gpu
+
+        # an NVML that refuses every query but the handle loses only those values
+        gpu = imported("services.live_stats", nvml()).get_live_stats()["gpu"]
+        assert (gpu["available"], gpu["percent"], gpu["temperature_c"], gpu["power_w"]) == (True, 0.0, None, None), gpu
+
+        # no NVML: no GPU, as upstream reports it
+        gpu = imported("services.live_stats", nvml(nvmlInit=not_supported)).get_live_stats()["gpu"]
+        assert gpu["available"] is False and "temperature_c" not in gpu, gpu
+
+        # the statistics of the classic interface show the utilisation and the memory of the system
+        classic = imported("shared.utils.stats", nvml(**gb10))
+        html, _ = classic.SystemStatsApp.get_system_stats(object.__new__(classic.SystemStatsApp), first=True)
+        assert "GPU: 96.0%" in html, html
+        assert "VRAM 0.0%" not in html, html
+    finally:
+        torch.cuda.is_initialized, torch.cuda.mem_get_info = cuda
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
 @check("model_gate_keeps_a_change_from_a_running_generation")
 def _():
     # A load of another local model stops the running llama-server. The gate
@@ -1178,6 +1422,82 @@ def _():
         raise AssertionError("the launcher accepted MAESTRO_LLM_THREADS=two")
     finally:
         del os.environ["MAESTRO_LLM_THREADS"]
+
+
+@check("llm_timeout_from_the_settings")
+def _():
+    # services.llm_timeout_seconds is the read timeout of the language model,
+    # default 600; the launcher reads it from wgp_config.json and stops at the
+    # start on an invalid value with the name of the setting; llama-server
+    # gets it as its --timeout
+    import math
+    import socket
+
+    import maestro_llm_timeout
+    import maestro_serve
+
+    assert maestro_llm_timeout.seconds_from({}) == 600
+    assert maestro_llm_timeout.seconds_from({"llm_timeout_seconds": None}) == 600
+    assert maestro_llm_timeout.seconds_from({"llm_timeout_seconds": 2400}) == 2400
+    assert maestro_llm_timeout.seconds_from({"llm_timeout_seconds": 30.5}) == 30.5
+    # the longest read timeout a socket of Python 3.11 waits for: a C int of milliseconds
+    assert maestro_llm_timeout.seconds_from({"llm_timeout_seconds": 2147483}) == 2147483
+    waiting, peer = socket.socketpair()
+    answers = []
+
+    def read():
+        try:
+            answers.append(waiting.recv(1))
+        except OSError as error:
+            answers.append(error)
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        waiting.settimeout(2147483)
+        reader.start()
+        reader.join(2)
+        assert reader.is_alive(), f"a read with the timeout 2147483 s ended within 2 s: {answers}"
+    finally:
+        # closing the peer ends the read
+        peer.close()
+        if reader.ident:
+            reader.join(5)
+        waiting.close()
+    for value in (0, -1, "2400", True, math.inf, math.nan, [2400], 2147483.5, 2147484, 4294968, 9223372036,
+                  10 ** 400):
+        try:
+            maestro_llm_timeout.seconds_from({"llm_timeout_seconds": value})
+        except ValueError as error:
+            assert str(error) == ("services.llm_timeout_seconds must be a number of seconds above 0 and at most "
+                                  f"2147483, such as 600, not {value!r}"), error
+        else:
+            raise AssertionError(f"services.llm_timeout_seconds {value!r} was accepted")
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            app_dir = Path(directory)
+            assert maestro_serve.llm_timeout(app_dir) == 600, "no configuration file gave another timeout than 600"
+            assert maestro_llm_timeout.timeout((10, 600)) == (10, 600)
+            config_file = app_dir / maestro_serve.CONFIG_FILENAME
+            config_file.write_text(json.dumps({"services": {"llm_timeout_seconds": 2400, "llm_provider": "remote"}}))
+            assert maestro_serve.llm_timeout(app_dir) == 2400
+            assert maestro_llm_timeout.seconds() == 2400
+            # upstream's connect timeout stays, the read timeout is the setting
+            assert maestro_llm_timeout.timeout((10, 600)) == (10, 2400)
+            assert maestro_llm_timeout.timeout(600) == (600, 2400)
+            assert maestro_llm_timeout.server_timeout() == "2400"
+            maestro_llm_timeout.configure({"llm_timeout_seconds": 30.5})
+            assert maestro_llm_timeout.server_timeout() == "31"
+            maestro_llm_timeout.configure({"llm_timeout_seconds": 2147483})
+            assert maestro_llm_timeout.server_timeout() == "2147483"
+            config_file.write_text(json.dumps({"services": {"llm_timeout_seconds": "soon"}}))
+            try:
+                maestro_serve.llm_timeout(app_dir)
+            except maestro_serve.ConfigurationError as error:
+                assert "services.llm_timeout_seconds" in str(error) and "'soon'" in str(error), error
+            else:
+                raise AssertionError("the launcher accepted services.llm_timeout_seconds 'soon'")
+    finally:
+        maestro_llm_timeout.configure({})
 
 
 @check("chatterbox_pre_download_finds_its_files")
@@ -4144,7 +4464,8 @@ def _():
                 child = capture._child
                 assert capture.isOpened() and capture.get(cv2.CAP_PROP_FRAME_WIDTH) == 16.0
                 try:
-                    capture.read()
+                    # where read does not end the decoder, it answers the frame, as on amd64
+                    assert capture.read()[0]
                     capture.release()
                 except maestro_users.VideoDecoderEnded as error:
                     assert str(error).startswith("Video decoder ended: crash.avi could not be read (it ended by SIG"), \
@@ -4858,8 +5179,13 @@ def _():
 MAIN_PROBE = r'''
 import json, os, runpy, sys, types
 sys.path.insert(0, "/opt/maestro/src/app")
-# main() takes the source off sys.path; the legacy probe's app directory is empty
+# main() takes the source off sys.path; the legacy probe's app directory is empty,
+# so main() finds the modules it imports only where the probe imported them first
 import maestro_off_loop, maestro_serve, uvicorn
+try:
+    import maestro_llm_timeout
+except ImportError:  # an image without the read timeout setting
+    pass
 
 mode = sys.argv[1]
 calls = []
@@ -4892,6 +5218,8 @@ inner = outer.app
 print(json.dumps({
     "calls": calls, "umask": umask, "outer": type(outer).__name__, "inner": type(inner).__name__,
     "inner_is_api": inner is api, "scoped_is_api": getattr(inner, "app", None) is api, "cwd": os.getcwd(),
+    # the read timeout of the language model main() configured, None where it configured none
+    "llm_timeout": getattr(sys.modules.get("maestro_llm_timeout"), "seconds", lambda: None)(),
 }))
 '''
 
@@ -4956,6 +5284,37 @@ def _():
         runtime = json.loads(runtime_file.read_text())
         assert runtime == {"kept": 1}, runtime
     assert {path: directory_state(path) for path in ("/state", "/output")} == before, "the start touched /state or /output"
+
+
+@check("launcher_applies_the_llm_timeout_at_the_start")
+def _():
+    # main() reads services.llm_timeout_seconds after MAESTRO_CONFIG is merged
+    # and before launch.py runs; an invalid value stops the start with its name
+    with tempfile.TemporaryDirectory() as directory:
+        assert run_main_probe("legacy", homes_environment(), directory)["llm_timeout"] == 600
+    with tempfile.TemporaryDirectory() as directory:
+        homes, queue = Path(directory) / "homes", Path(directory) / "queue"
+        homes.mkdir()
+        (queue / "app").mkdir(parents=True)
+        (queue / "app" / "wgp_config.json").write_text(json.dumps({"video_profile": 4}))
+        seen = run_main_probe("homes", homes_environment(
+            MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR=str(queue), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24",
+            MAESTRO_CONFIG=json.dumps({"services": {"llm_timeout_seconds": 2400}}),
+        ))
+        assert seen["llm_timeout"] == 2400, seen
+    with tempfile.TemporaryDirectory() as directory:
+        homes, queue = Path(directory) / "homes", Path(directory) / "queue"
+        homes.mkdir()
+        (queue / "app").mkdir(parents=True)
+        (queue / "app" / "wgp_config.json").write_text(json.dumps({"video_profile": 4}))
+        result = subprocess.run(
+            [sys.executable, "-c", MAIN_PROBE, "homes"], capture_output=True, text=True, env=homes_environment(
+                MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR=str(queue), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24",
+                MAESTRO_CONFIG=json.dumps({"services": {"llm_timeout_seconds": 0}}),
+            ))
+        assert result.returncode != 0, f"the start accepted services.llm_timeout_seconds 0: {result.stdout[-1500:]}"
+        assert "services.llm_timeout_seconds must be a number of seconds above 0" in result.stderr, result.stderr[-1500:]
+        assert "run_path" not in result.stdout, "launch.py ran despite the invalid setting"
 
 
 @check("homes_rely_on_upstream_names")

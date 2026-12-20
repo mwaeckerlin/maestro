@@ -59,9 +59,9 @@ from maestro_song_writer import Purpose, SongWriterError
 # The default of enhance_max_tokens: thinking plus a prompt. Upstream gives a
 # local writer that thinks 8192 tokens of thinking for a prompt; a remote Qwen
 # 35B-A3B wrote 784 tokens in 31 s, so 8192 tokens take about 330 s, below the
-# 600 s llm_service waits for an answer. Without a Max tokens of the user, a
-# request upstream gives more, as the speech writer's 2048 tokens and 16384 of
-# thinking, keeps upstream's limit.
+# default 600 s of services.llm_timeout_seconds. Without a Max tokens of the
+# user, a request upstream gives more, as the speech writer's 2048 tokens and
+# 16384 of thinking, keeps upstream's limit.
 DEFAULT_MAX_TOKENS = 8192
 PURPOSE = Purpose("enhance", "the prompt enhancement", "enhance the prompt again", "enhance_max_tokens",
                   DEFAULT_MAX_TOKENS, answer_length=False)

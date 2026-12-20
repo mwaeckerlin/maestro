@@ -89,9 +89,14 @@ COPY app/maestro_serve.py app/maestro_serve.py
 # the language model calls of the API in worker threads, the song writer, the
 # prompt enhancement, the gate between generations and a change of the model,
 # the pre-download of models without checkpoint URLs, and the per-user homes
-# with their video decoder, which reads a video in a process of its own
-COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/maestro_video_decoder.py app/
+# with their video decoder, which reads a video in a process of its own, the
+# read timeout of the language model, and the values of the GPU
+COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/maestro_video_decoder.py app/maestro_llm_timeout.py app/maestro_gpu_stats.py app/
 RUN python3 /opt/maestro/bin/upstream-patch.py launch
+# every request of the language model waits as long as services.llm_timeout_seconds says
+RUN python3 /opt/maestro/bin/upstream-patch.py llm
+# a value of the GPU that NVML refuses, such as the memory of the GB10, loses only that value
+RUN python3 /opt/maestro/bin/upstream-patch.py gpu
 RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
 
 # The runtime closure for the final stage: the shared libraries of every

@@ -64,11 +64,11 @@ DESCRIPTION_FIELD = re.compile("^e.g. an upbeat synthwave track")
 def fresh_services():
     """Maestro's services settings of the harness and empty records for every test."""
     requests.put(HARNESS_URL + "/api/v1/e2e/services", json={}, timeout=10).raise_for_status()
-    requests.put(OBSERVED, json={"read_timeout": None}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={}, timeout=10).raise_for_status()
     requests.delete(FAKE_LLM_URL + "/fake/requests", timeout=10).raise_for_status()
     yield
     requests.put(HARNESS_URL + "/api/v1/e2e/services", json={}, timeout=10).raise_for_status()
-    requests.put(OBSERVED, json={"read_timeout": None}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={}, timeout=10).raise_for_status()
 
 
 def services(**settings):
@@ -333,10 +333,10 @@ def test_song_stopped_at_the_limit_reports_the_limit():
 
 
 def test_model_slower_than_the_read_timeout_reports_the_timeout():
-    # the real model takes several seconds for a song, the read timeout is 1 s
-    # instead of 600 s; without thinking and with the song's own length the
-    # request the model goes on with after the timeout stays short
-    requests.put(OBSERVED, json={"read_timeout": 1}, timeout=10).raise_for_status()
+    # the real model takes several seconds for a song, services.llm_timeout_seconds
+    # is 1 s instead of 600 s; without thinking and with the song's own length
+    # the request the model goes on with after the timeout stays short
+    services(llm_timeout_seconds=1)
     detail = error(write(reasoning="off", max_tokens=ANSWER_TOKENS), 504, "song_writer.timeout")
     assert detail["params"] == {"timeout_seconds": 1, "model": "chat", "reasoning": "off", "max_tokens": ANSWER_TOKENS}
     assert detail["message"] == (
@@ -440,7 +440,7 @@ def test_song_loads_again_where_the_model_was_unloaded_before_its_request():
     # the harness unloads the model in the song's thread right after its load,
     # so the song finds it unloaded at its request, as after a job of the GPU
     # between the load and the request: the song loads it again and is written
-    requests.put(OBSERVED, json={"read_timeout": None, "unload_after_load": True}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={"unload_after_load": True}, timeout=10).raise_for_status()
     song(write(reasoning="off"))
     assert observed()["loads"] == ["chat", "chat"], observed()["loads"]
 

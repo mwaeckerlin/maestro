@@ -57,13 +57,13 @@ CHOICE_KEY = "maestro_prompt_enhancer"
 def fresh_services():
     """Maestro's services settings of the harness, empty records and no running generation for every test."""
     requests.put(HARNESS_URL + "/api/v1/e2e/services", json={}, timeout=10).raise_for_status()
-    requests.put(OBSERVED, json={"read_timeout": None}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={}, timeout=10).raise_for_status()
     requests.put(GENERATION, json={"running": False}, timeout=10).raise_for_status()
     requests.delete(FAKE_LLM_URL + "/fake/requests", timeout=10).raise_for_status()
     yield
     requests.put(GENERATION, json={"running": False}, timeout=10).raise_for_status()
     requests.put(HARNESS_URL + "/api/v1/e2e/services", json={}, timeout=10).raise_for_status()
-    requests.put(OBSERVED, json={"read_timeout": None}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={}, timeout=10).raise_for_status()
 
 
 def services(**settings):
@@ -236,7 +236,8 @@ def test_enhancement_stopped_at_the_limit_reports_the_limit():
 
 
 def test_model_slower_than_the_read_timeout_reports_the_timeout():
-    requests.put(OBSERVED, json={"read_timeout": 1}, timeout=10).raise_for_status()
+    # services.llm_timeout_seconds is 1 s instead of 600 s
+    services(llm_timeout_seconds=1)
     detail = error(enhance(reasoning="off", max_tokens=512), 504, "enhance.timeout")
     assert detail["params"] == {"timeout_seconds": 1, "model": "chat", "reasoning": "off", "max_tokens": 512}
     assert detail["message"] == (
@@ -249,7 +250,7 @@ def test_enhancement_loads_again_where_the_model_was_unloaded_before_its_request
     # the harness unloads the model in the enhancement's thread right after its
     # load, as a job of the GPU can between the load and the request: the
     # enhancement loads it again and reaches the model
-    requests.put(OBSERVED, json={"read_timeout": None, "unload_after_load": True}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={"unload_after_load": True}, timeout=10).raise_for_status()
     enhanced(enhance(reasoning="off"))
     assert observed()["loads"] == ["chat", "chat"], observed()["loads"]
 
@@ -265,7 +266,7 @@ def test_running_generation_answers_409_with_upstreams_sentence():
 def test_model_changed_three_times_reports_model_changed():
     # the harness unloads the model right after each of three loads, as other
     # requests can between the enhancement's load and its request
-    requests.put(OBSERVED, json={"read_timeout": None, "unload_after_load": 3}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={"unload_after_load": 3}, timeout=10).raise_for_status()
     detail = error(enhance(reasoning="off"), 503, "enhance.model_changed")
     assert detail["params"] == {"attempts": 3, "model": "chat", "reasoning": "off"}
     assert detail["message"] == (
@@ -301,7 +302,7 @@ def test_queued_enhancement_returns_a_prompt_with_the_defaults():
     # queue's thread; the job carries no choice of the browser, so the defaults
     # of the settings apply. The harness unloads the model once after its load,
     # and the enhancement loads it again (regression B13 for the queued path)
-    requests.put(OBSERVED, json={"read_timeout": None, "unload_after_load": 1}, timeout=10).raise_for_status()
+    requests.put(OBSERVED, json={"unload_after_load": 1}, timeout=10).raise_for_status()
     answer = requests.post(DEFERRED, json={"prompt": PROMPT, "mode": "video"}, timeout=REAL_MODEL_SECONDS).json()
     assert "error" not in answer, answer
     assert answer["prompt"].strip() and answer["prompt"] != PROMPT, answer

@@ -342,6 +342,195 @@ else
     _fail "download_loop_anchor_missing_stops_the_patch" "${result}"
 fi
 
+# every request to a chat completion address or to Anthropic waits as long as
+# services.llm_timeout_seconds says and keeps upstream's connect timeout; the
+# list of models and the token count keep their own timeouts
+LLM="${SOURCE}/llm"
+mkdir -p "${LLM}/app/services"
+cat > "${LLM}/app/services/llm_service.py" << 'PYTHON'
+"""A language model service."""
+import requests
+
+
+def _server_url():
+    return "http://provider"
+
+
+def models(url):
+    return requests.get(f"{url}/v1/models", timeout=10)
+
+
+def tokens(text):
+    return requests.post(f"{_server_url()}/tokenize", json={"content": text}, timeout=(5, 30))
+
+
+def generate(payload):
+    return requests.post(
+        f"{_server_url()}/v1/chat/completions",
+        json=payload,
+        timeout=(10, 600),
+    )
+
+
+def generate_streaming(payload):
+    return requests.post(f"{_server_url()}/v1/chat/completions", json=payload, timeout=(10, 600), stream=True)
+
+
+def generate_anthropic(payload):
+    return requests.post("https://api.anthropic.com/v1/messages", json=payload, timeout=600)
+
+
+def server_command(server_exe, gguf_path):
+    cmd = [
+        server_exe,
+        "--model", gguf_path,
+    ]
+    return cmd
+PYTHON
+cp "${LLM}/app/services/llm_service.py" "${SOURCE}/llm_service-original.py"
+result=$(cd "${LLM}" && python3 -I "${PATCHER}" llm 2>&1 && python3 -I - app/services/llm_service.py << 'PYTHON' 2>&1
+import sys
+
+for line in open(sys.argv[1], encoding="utf-8"):
+    if "timeout" in line:
+        print(line.strip())
+PYTHON
+)
+expected='upstream-patch: app/services/llm_service.py: read timeout of services.llm_timeout_seconds in 3 requests at lines 18, 26, 30 and in the llama-server command at line 34
+import maestro_llm_timeout as _maestro_llm_timeout
+return requests.get(f"{url}/v1/models", timeout=10)
+return requests.post(f"{_server_url()}/tokenize", json={"content": text}, timeout=(5, 30))
+timeout=_maestro_llm_timeout.timeout((10, 600)),
+return requests.post(f"{_server_url()}/v1/chat/completions", json=payload, timeout=_maestro_llm_timeout.timeout((10, 600)), stream=True)
+return requests.post("https://api.anthropic.com/v1/messages", json=payload, timeout=_maestro_llm_timeout.timeout(600))
+cmd += ["--timeout", _maestro_llm_timeout.server_timeout()]'
+if [[ "${result}" == "${expected}" ]]; then
+    _pass "llm_requests_wait_as_long_as_the_setting"
+else
+    _fail "llm_requests_wait_as_long_as_the_setting" "${result}"
+fi
+
+# a request to the language model without a timeout stops the build with the
+# file and its line
+python3 -I - "${LLM}/app/services/llm_service.py" "${SOURCE}/llm_service-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "json=payload, timeout=600)", "json=payload)"), encoding="utf-8")
+PYTHON
+result=$(cd "${LLM}" && python3 -I "${PATCHER}" llm 2>&1)
+if [[ "${result}" == "upstream-patch: the request of app/services/llm_service.py at line 30 names no timeout, so it waits without the setting services.llm_timeout_seconds" ]]; then
+    _pass "llm_request_without_timeout_stops_the_patch"
+else
+    _fail "llm_request_without_timeout_stops_the_patch" "${result}"
+fi
+
+# a llama-server command the patch no longer finds stops the build, because
+# llama-server would keep its default read and write timeout of 600 seconds
+python3 -I - "${LLM}/app/services/llm_service.py" "${SOURCE}/llm_service-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    '"--model", gguf_path,', '"-m", gguf_path,'), encoding="utf-8")
+PYTHON
+result=$(cd "${LLM}" && python3 -I "${PATCHER}" llm 2>&1)
+if [[ "${result}" == 'upstream-patch: app/services/llm_service.py has 0 commands cmd = [..., "--model", ...] of llama-server, expected one' ]]; then
+    _pass "llm_without_the_llama_server_command_stops_the_patch"
+else
+    _fail "llm_without_the_llama_server_command_stops_the_patch" "${result}"
+fi
+
+# each value of the GPU stands on its own: get_live_stats is wrapped and the
+# try of the classic statistics becomes one call that reads each query
+GPU="${SOURCE}/gpu"
+mkdir -p "${GPU}/app/services" "${GPU}/app/shared/utils"
+cat > "${GPU}/app/services/live_stats.py" << 'PYTHON'
+"""Live statistics."""
+
+
+def get_live_stats():
+    gpu_available = False
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        gpu_available = True
+    except Exception:
+        gpu_available = False
+    return {"ram": {"used_gb": 1.0, "total_gb": 2.0}, "gpu": {"available": gpu_available}}
+PYTHON
+cat > "${GPU}/app/shared/utils/stats.py" << 'PYTHON'
+"""Classic statistics."""
+import pynvml
+
+
+class SystemStatsApp:
+    def get_system_stats(self, first=False):
+        ram_used_gb, ram_total_gb, ram_percent = 1.0, 2.0, 50.0
+        if first:
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+                gpu_percent = util.gpu
+                mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                vram_percent = (mem_info.used / mem_info.total) * 100
+                vram_used_gb = mem_info.used / (1024**3)
+                vram_total_gb = mem_info.total / (1024**3)
+            except pynvml.NVMLError:
+                gpu_percent, vram_percent, vram_used_gb, vram_total_gb = 0, 0, 0, 0
+        return f"{gpu_percent} {vram_percent} {vram_used_gb} {vram_total_gb}"
+PYTHON
+cp "${GPU}/app/shared/utils/stats.py" "${SOURCE}/stats-original.py"
+cp "${GPU}/app/services/live_stats.py" "${SOURCE}/live_stats-original.py"
+result=$(cd "${GPU}" && python3 -I "${PATCHER}" gpu 2>&1 && python3 -I - app/services/live_stats.py app/shared/utils/stats.py << 'PYTHON' 2>&1
+import sys
+
+print(open(sys.argv[1], encoding="utf-8").read().splitlines()[-4:])
+print(open(sys.argv[2], encoding="utf-8").read(), end="")
+PYTHON
+)
+expected='upstream-patch: app/services/live_stats.py: every value of the GPU in get_live_stats on its own
+upstream-patch: app/shared/utils/stats.py: every value of the GPU in get_system_stats on its own, line 9
+['"'"'# every value of the GPU on its own (app/maestro_gpu_stats.py)'"'"', '"'"'import maestro_gpu_stats as _maestro_gpu_stats  # noqa: E402'"'"', '"'"''"'"', '"'"'get_live_stats = _maestro_gpu_stats.every_value(get_live_stats)'"'"']
+"""Classic statistics."""
+import maestro_gpu_stats as _maestro_gpu_stats
+import pynvml
+
+
+class SystemStatsApp:
+    def get_system_stats(self, first=False):
+        ram_used_gb, ram_total_gb, ram_percent = 1.0, 2.0, 50.0
+        if first:
+            gpu_percent, vram_percent, vram_used_gb, vram_total_gb = _maestro_gpu_stats.classic(ram_used_gb, ram_total_gb, ram_percent)
+        return f"{gpu_percent} {vram_percent} {vram_used_gb} {vram_total_gb}"'
+if [[ "${result}" == "${expected}" ]]; then
+    _pass "gpu_values_each_on_their_own"
+else
+    _fail "gpu_values_each_on_their_own" "${result}"
+fi
+
+# a try of the classic statistics that no longer sets one of the four values
+# stops the build before either file is written, because upstream changed
+# what the call replaces
+python3 -I - "${GPU}/app/shared/utils/stats.py" "${SOURCE}/stats-original.py" "${GPU}/app/services/live_stats.py" "${SOURCE}/live_stats-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "                vram_total_gb = mem_info.total / (1024**3)\n", "").replace(
+    "gpu_percent, vram_percent, vram_used_gb, vram_total_gb = 0, 0, 0, 0", "gpu_percent = vram_percent = vram_used_gb = 0"),
+    encoding="utf-8")
+Path(sys.argv[3]).write_text(Path(sys.argv[4]).read_text(encoding="utf-8"), encoding="utf-8")
+PYTHON
+result=$(cd "${GPU}" && python3 -I "${PATCHER}" gpu 2>&1)
+if [[ "${result}" == "upstream-patch: the try of app/shared/utils/stats.py at line 9 no longer sets vram_total_gb" ]] \
+    && cmp -s "${GPU}/app/services/live_stats.py" "${SOURCE}/live_stats-original.py"; then
+    _pass "gpu_try_without_a_value_stops_the_patch"
+else
+    _fail "gpu_try_without_a_value_stops_the_patch" "${result}"
+fi
+
 # a place of the interface that upstream changed stops the build with its file
 # and the line the step looks for
 : > "${SAMPLE}/ui/src/lib/songWriter.ts"

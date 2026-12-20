@@ -4,7 +4,9 @@
 Usage, from the root of the upstream source:
 
     upstream-patch.py launch   the API in app/launch.py
-    upstream-patch.py ui       the Write Song panel and the prompt enhancement settings in ui/src
+    upstream-patch.py llm      the read timeout of the language model in app/services/llm_service.py
+    upstream-patch.py gpu      the GPU values of app/services/live_stats.py and app/shared/utils/stats.py
+    upstream-patch.py ui       the Write Song panel, the prompt enhancement settings and the SYSTEM panel in ui/src
 
 launch: every call that loads, calls or unloads the language model
 synchronously in an async function of launch.py, the route handlers and the
@@ -33,11 +35,29 @@ checkpoint URLs, such as chatterbox, as wgp.load_models does, names the files
 still missing afterwards, and its readiness check finds them through
 maestro_model_files.family_files_present.
 
+llm: every request of llm_service to a chat completion address or to
+Anthropic's messages waits for the answer as long as the setting
+services.llm_timeout_seconds says (app/maestro_llm_timeout.py) instead of a
+fixed 600 seconds, and keeps upstream's connect timeout; the local
+llama-server starts with the same --timeout. Such a request without a
+timeout or no such request at all stops the build with the file and the
+line, and not exactly one llama-server command with the file and the number
+found.
+
+gpu: get_live_stats of services/live_stats.py, which the SYSTEM panel and the
+performance plan of a job read, and get_system_stats of shared/utils/stats.py,
+the statistics of the classic interface, read each NVML query of the GPU on
+its own through app/maestro_gpu_stats.py, so a query NVML refuses, such as the
+memory of the NVIDIA GB10, loses only its own value. get_live_stats also
+reports the temperature and the power of the GPU.
+
 ui: the Write Song panel shows the song writer settings of
 ui/src/components/Sidebar/SongWriterSettings.tsx, and the prompt shows the
 same settings for the prompt enhancement below its messages; writeSong,
 generateMusic and enhancePrompt of the API client send their requests with the
-stored choice through ui/src/lib/songWriter.ts.
+stored choice through ui/src/lib/songWriter.ts. The SYSTEM panel shows the
+temperature and the power of the GPU, and the memory the GPU shares with the
+system where NVML reports no memory of its own.
 
 The places are found in the syntax tree of launch.py, so the patch follows
 upstream's changes to them; a step that finds no place, or more than one, stops
@@ -49,6 +69,26 @@ from pathlib import Path
 
 LAUNCH = Path("app/launch.py")
 SERVICES = Path("app/services")
+LLM_SERVICE = SERVICES / "llm_service.py"
+# where llm_service asks the language model: an OpenAI-compatible server, and Anthropic
+CHAT_COMPLETIONS = "/v1/chat/completions"
+ANTHROPIC_MESSAGES = "https://api.anthropic.com/v1/messages"
+LLM_TIMEOUT_IMPORT = "import maestro_llm_timeout as _maestro_llm_timeout"
+LLM_TIMEOUT_FUNCTION = "_maestro_llm_timeout.timeout"
+LLM_TIMEOUT_CALL = LLM_TIMEOUT_FUNCTION + "({original})"
+# llama-server's read and write timeout, --timeout, is 600 seconds by default
+LLAMA_SERVER_TIMEOUT = 'cmd += ["--timeout", _maestro_llm_timeout.server_timeout()]'
+
+LIVE_STATS = SERVICES / "live_stats.py"
+CLASSIC_STATS = Path("app/shared/utils/stats.py")
+GPU_IMPORT = "import maestro_gpu_stats as _maestro_gpu_stats"
+LIVE_STATS_WRAP = (f"# every value of the GPU on its own (app/maestro_gpu_stats.py)\n{GPU_IMPORT}  # noqa: E402\n\n"
+                   "get_live_stats = _maestro_gpu_stats.every_value(get_live_stats)\n")
+CLASSIC_VALUES = {"gpu_percent", "vram_percent", "vram_used_gb", "vram_total_gb"}
+# the memory of the system, which get_system_stats reads before its try
+CLASSIC_RAM = ("ram_used_gb", "ram_total_gb", "ram_percent")
+CLASSIC_CALL = ("gpu_percent, vram_percent, vram_used_gb, vram_total_gb = "
+                f"_maestro_gpu_stats.classic({', '.join(CLASSIC_RAM)})")
 # upstream's own decorator that runs a handler in a worker thread
 UPSTREAM_OFF_LOOP = "_interactive_enhancement_slot"
 IN_THREAD = "_maestro_in_thread"
@@ -282,10 +322,11 @@ def blocking_calls(trees):
 class Edits:
     """Replacements of source ranges, given in line and UTF-8 column positions of the original."""
 
-    def __init__(self, source):
+    def __init__(self, source, path=LAUNCH):
         self.lines = source.splitlines(keepends=True)
         self.data = source.encode("utf-8")
         self.edits = []
+        self.path = path
 
     def offset(self, line, column):
         return sum(len(text.encode("utf-8")) for text in self.lines[:line - 1]) + column
@@ -305,7 +346,7 @@ class Edits:
         edits = sorted(self.edits, key=lambda edit: (edit[0], edit[1]))
         for (_, end, _), (start, _, _) in zip(edits, edits[1:]):
             if start < end:
-                fail(f"two changes of {LAUNCH} overlap; a call of the model inside another one is not supported")
+                fail(f"two changes of {self.path} overlap; a call of the model inside another one is not supported")
         data = self.data
         for start, end, text in reversed(edits):
             data = data[:start] + text.encode("utf-8") + data[end:]
@@ -554,6 +595,169 @@ def patch_family_downloads(tree, edits):
                   FAMILY_READY.format(model_type=ready.args.args[0].arg))
 
 
+# --- the read timeout of the language model ------------------------------------------
+
+
+def address_text(node):
+    """The constant text of a request's address, the formatted parts left out; None for any other address."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(part.value for part in node.values if isinstance(part, ast.Constant))
+    return None
+
+
+def model_requests(tree):
+    """Every requests.<method>(...) of a module whose address is a chat completion or Anthropic's messages."""
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "requests" and node.args):
+            continue
+        address = address_text(node.args[0])
+        if address is not None and (address.endswith(CHAT_COMPLETIONS) or address.startswith(ANTHROPIC_MESSAGES)):
+            found.append(node)
+    return found
+
+
+def insert_import(tree, edits, path, statement):
+    """Put an import statement before the first import of a module, after a from __future__ import."""
+    first_import = next((node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                         and not (isinstance(node, ast.ImportFrom) and node.module == "__future__")), None)
+    if first_import is None:
+        fail(f"{path} has no import to put {statement!r} beside")
+    edits.insert_line(first_import.lineno, f"{statement}\n")
+
+
+def server_commands(tree):
+    """Every assignment of the command of the local llama-server: cmd = [<program>, "--model", ...]."""
+    return [node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and [ast.unparse(target) for target in node.targets] == ["cmd"]
+            and isinstance(node.value, ast.List)
+            and any(isinstance(item, ast.Constant) and item.value == "--model" for item in node.value.elts)]
+
+
+def patch_llm():
+    source = read(LLM_SERVICE)
+    if LLM_TIMEOUT_IMPORT in source:
+        fail(f"{LLM_SERVICE} is patched already")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        fail(f"{LLM_SERVICE} does not parse ({error.msg}, line {error.lineno}), so its requests are unknown")
+    found = sorted(model_requests(tree), key=lambda call: (call.lineno, call.col_offset))
+    if not found:
+        fail(f"{LLM_SERVICE} sends no request to {CHAT_COMPLETIONS} or {ANTHROPIC_MESSAGES}")
+    edits = Edits(source, LLM_SERVICE)
+    for call in found:
+        timeouts = [keyword.value for keyword in call.keywords if keyword.arg == "timeout"]
+        if len(timeouts) != 1:
+            fail(f"the request of {LLM_SERVICE} at line {call.lineno} names no timeout, so it waits without the "
+                 f"setting services.llm_timeout_seconds")
+        value = timeouts[0]
+        original = edits.text((value.lineno, value.col_offset), (value.end_lineno, value.end_col_offset))
+        edits.replace((value.lineno, value.col_offset), (value.end_lineno, value.end_col_offset),
+                      LLM_TIMEOUT_CALL.format(original=original))
+    commands = server_commands(tree)
+    if len(commands) != 1:
+        fail(f"{LLM_SERVICE} has {len(commands)} commands cmd = [..., \"--model\", ...] of llama-server, expected one")
+    command = commands[0]
+    if any(isinstance(item, ast.Constant) and item.value in ("--timeout", "-to") for item in command.value.elts):
+        fail(f"the llama-server command of {LLM_SERVICE} at line {command.lineno} names a --timeout already")
+    edits.insert_line(command.end_lineno + 1, f"{indentation(edits.lines, command.lineno)}{LLAMA_SERVER_TIMEOUT}\n")
+    insert_import(tree, edits, LLM_SERVICE, LLM_TIMEOUT_IMPORT)
+    patched = edits.apply()
+    unpatched = [call.lineno for call in model_requests(ast.parse(patched))
+                 if not any(keyword.arg == "timeout" and isinstance(keyword.value, ast.Call)
+                            and ast.unparse(keyword.value.func) == LLM_TIMEOUT_FUNCTION for keyword in call.keywords)]
+    if unpatched:
+        fail(f"requests of {LLM_SERVICE} still wait without the setting at lines {', '.join(map(str, unpatched))}")
+    if patched.count(LLAMA_SERVER_TIMEOUT) != 1:
+        fail(f"the llama-server command of {LLM_SERVICE} still runs without the setting")
+    LLM_SERVICE.write_text(patched, encoding="utf-8")
+    print(f"upstream-patch: {LLM_SERVICE}: read timeout of services.llm_timeout_seconds in {len(found)} requests "
+          f"at lines {', '.join(str(call.lineno) for call in found)} and in the llama-server command at line "
+          f"{command.lineno}", flush=True)
+
+
+# --- the GPU in the SYSTEM panel -----------------------------------------------------
+
+
+def parsed(path):
+    """The source of an upstream module and its syntax tree; stops where it is patched already or does not parse."""
+    source = read(path)
+    if GPU_IMPORT in source:
+        fail(f"{path} is patched already")
+    try:
+        return source, ast.parse(source)
+    except SyntaxError as error:
+        fail(f"{path} does not parse ({error.msg}, line {error.lineno}), so its GPU values are unknown")
+
+
+def assigned(nodes):
+    """The names a list of statements assigns."""
+    return {node.id for statement in nodes for node in ast.walk(statement)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+
+
+def live_stats_patched():
+    """services/live_stats.py with get_live_stats wrapped in maestro_gpu_stats.every_value."""
+    source, tree = parsed(LIVE_STATS)
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "get_live_stats"]
+    if len(functions) != 1:
+        fail(f"{LIVE_STATS} has {len(functions)} functions get_live_stats, expected one")
+    keys = {key.value for node in ast.walk(functions[0]) if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)
+            for key in node.value.keys if isinstance(key, ast.Constant)}
+    if not {"gpu", "ram"} <= keys:
+        fail(f"get_live_stats of {LIVE_STATS} returns no dict with \"gpu\" and \"ram\" (line {functions[0].lineno})")
+    return f"{source.rstrip()}\n\n\n{LIVE_STATS_WRAP}"
+
+
+def classic_stats_patched():
+    """shared/utils/stats.py with the try around the NVML queries replaced, and the line of that try."""
+    source, tree = parsed(CLASSIC_STATS)
+    functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "get_system_stats"]
+    if len(functions) != 1:
+        fail(f"{CLASSIC_STATS} has {len(functions)} functions get_system_stats, expected one")
+    function = functions[0]
+    tries = [node for node in ast.walk(function) if isinstance(node, ast.Try) and any(
+        isinstance(call, ast.Attribute) and call.attr == "nvmlDeviceGetMemoryInfo" for call in ast.walk(node))]
+    if len(tries) != 1:
+        fail(f"get_system_stats of {CLASSIC_STATS} has {len(tries)} tries around nvmlDeviceGetMemoryInfo, expected one")
+    query = tries[0]
+    names = assigned([query])
+    if not CLASSIC_VALUES <= names:
+        fail(f"the try of {CLASSIC_STATS} at line {query.lineno} no longer sets {', '.join(sorted(CLASSIC_VALUES - names))}")
+    inside = range(query.lineno, query.end_lineno + 1)
+    used_after = {node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                  and node.lineno not in inside}
+    lost = (names - CLASSIC_VALUES) & used_after
+    if lost:
+        fail(f"get_system_stats of {CLASSIC_STATS} reads {', '.join(sorted(lost))} of the try at line {query.lineno} "
+             f"after it")
+    before = assigned([statement for statement in function.body if statement.end_lineno < query.lineno])
+    missing = [name for name in CLASSIC_RAM if name not in before]
+    if missing:
+        fail(f"get_system_stats of {CLASSIC_STATS} sets no {', '.join(missing)} before line {query.lineno}")
+    edits = Edits(source, CLASSIC_STATS)
+    edits.replace((query.lineno, 0), (query.end_lineno + 1, 0), f"{indentation(edits.lines, query.lineno)}{CLASSIC_CALL}\n")
+    insert_import(tree, edits, CLASSIC_STATS, GPU_IMPORT)
+    patched = edits.apply()
+    ast.parse(patched)
+    return patched, query.lineno
+
+
+def patch_gpu():
+    # both files are checked before either is written
+    live_stats = live_stats_patched()
+    classic_stats, line = classic_stats_patched()
+    LIVE_STATS.write_text(live_stats, encoding="utf-8")
+    print(f"upstream-patch: {LIVE_STATS}: every value of the GPU in get_live_stats on its own", flush=True)
+    CLASSIC_STATS.write_text(classic_stats, encoding="utf-8")
+    print(f"upstream-patch: {CLASSIC_STATS}: every value of the GPU in get_system_stats on its own, line {line}",
+          flush=True)
+
+
 # --- the Write Song panel ------------------------------------------------------------
 
 UI_EDITS = {
@@ -666,6 +870,78 @@ UI_EDITS = {
          "<summary className=\"cursor-pointer\">Technical details</summary>"
          "<pre className=\"whitespace-pre-wrap\">{writeDetail}</pre></details>}\n"),
     ),
+    # the values get_live_stats adds through app/maestro_gpu_stats.py
+    "ui/src/types/index.ts": (
+        ("""    vram_percent: number
+  }
+  /** Generation model currently resident in VRAM (WGP/mmgp). `loaded`
+""",
+         """    vram_percent: number
+    /** NVML's temperature (°C) and power draw (W) of the GPU; null where NVML refuses the query. */
+    temperature_c?: number | null
+    power_w?: number | null
+    /** The memory the GPU uses where NVML reports none of its own, such as the
+     *  unified memory of the NVIDIA GB10: CUDA's figures, else the system's. */
+    shared_memory?: { used_gb: number; total_gb: number; percent: number; source: 'cuda' | 'system' }
+  }
+  /** Generation model currently resident in VRAM (WGP/mmgp). `loaded`
+"""),
+    ),
+    # the SYSTEM panel shows a GPU whose memory NVML refuses, with its
+    # temperature, its power and the memory it shares with the system
+    "ui/src/components/Sidebar/HardwareStatusBar.tsx": (
+        ("  const fmtG = (v?: number) => (v == null ? '—' : `${v.toFixed(1)}G`)\n",
+         """  const fmtG = (v?: number) => (v == null ? '—' : `${v.toFixed(1)}G`)
+  const shared = gpu?.shared_memory
+  const gpuMemory = shared
+    ? { used: shared.used_gb, total: shared.total_gb, percent: shared.percent,
+        title: shared.source === 'cuda'
+          ? 'Memory the GPU shares with the system, as CUDA reports it (NVML reports no memory for this GPU)'
+          : 'Memory of the system, which the GPU shares (NVML reports no memory for this GPU)' }
+    : { used: gpu?.vram_used_gb, total: gpu?.vram_total_gb, percent: gpu?.vram_percent ?? 0, title: undefined }
+  const temperature = gpu?.temperature_c == null ? '—' : `${gpu.temperature_c.toFixed(0)} °C`
+  const power = gpu?.power_w == null ? '—' : `${gpu.power_w.toFixed(0)} W`
+  const gpuReadings = gpu?.temperature_c != null || gpu?.power_w != null
+"""),
+        ("""            title={`GPU compute ${gpu.percent.toFixed(0)}% (NVIDIA) · VRAM ${fmtGb(gpu.vram_used_gb, gpu.vram_total_gb)}`}
+          >
+            <Zap size={11} className="text-text-muted" />
+            <span className="tabular-nums">{gpu.percent.toFixed(0)}%</span>
+            <span className={`tabular-nums ${fullnessText(gpu.vram_percent)}`}>{fmtG(gpu.vram_used_gb)}</span>
+""",
+         """            title={`GPU compute ${gpu.percent.toFixed(0)}% (NVIDIA) · VRAM ${fmtGb(gpuMemory.used, gpuMemory.total)}`
+              + (gpuReadings ? ` · ${temperature} · ${power}` : '')}
+          >
+            <Zap size={11} className="text-text-muted" />
+            <span className="tabular-nums">{gpu.percent.toFixed(0)}%</span>
+            <span className={`tabular-nums ${fullnessText(gpuMemory.percent)}`}>{fmtG(gpuMemory.used)}</span>
+"""),
+        ("""            <Gauge
+              label="VRAM"
+              percent={gpu.vram_percent}
+              value={fmtGb(gpu.vram_used_gb, gpu.vram_total_gb)}
+              fill={fullnessColor(gpu.vram_percent)}
+            />
+          </>
+""",
+         """            <Gauge
+              label="VRAM"
+              percent={gpuMemory.percent}
+              value={fmtGb(gpuMemory.used, gpuMemory.total)}
+              fill={fullnessColor(gpuMemory.percent)}
+              title={gpuMemory.title}
+            />
+            {gpuReadings && (
+              <div className="flex items-center gap-2 text-[10px]" title="GPU temperature and power draw (NVIDIA, as reported by nvidia-smi)">
+                <span className="w-10 shrink-0 text-text-muted uppercase tracking-wide">Temp</span>
+                <span className="flex-1 text-text-secondary tabular-nums">{temperature}</span>
+                <span className="shrink-0 text-text-muted uppercase tracking-wide">Power</span>
+                <span className="w-[92px] shrink-0 text-right text-text-secondary tabular-nums">{power}</span>
+              </div>
+            )}
+          </>
+"""),
+    ),
 }
 UI_FILES = ("ui/src/lib/songWriter.ts", "ui/src/components/Sidebar/SongWriterSettings.tsx")
 
@@ -686,7 +962,7 @@ def patch_ui():
 
 
 def main(argv):
-    actions = {"launch": patch_launch, "ui": patch_ui}
+    actions = {"launch": patch_launch, "llm": patch_llm, "gpu": patch_gpu, "ui": patch_ui}
     if len(argv) != 2 or argv[1] not in actions:
         fail(f"usage: {argv[0]} {'|'.join(actions)}")
     actions[argv[1]]()

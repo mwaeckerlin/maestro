@@ -13,8 +13,10 @@ Write Song and the Director's music track, the text generation route, the
 prompt enhancement route with upstream's interactive slot, and their helpers
 out of the image's launch.py and runs them with the real services.llm_service
 against the remote provider of SERVICES: LiteLLM with qwen3:0.6b, through the
-relay of the stack's fake-llm. Only wgp, the engine, the job list, and the
-music rendering of services.director_pipeline are replaced.
+relay of the stack's fake-llm. The live statistics of the SYSTEM panel run
+the image's route and services.live_stats on NVML as the NVIDIA GB10 answers
+(gb10_nvml). Only wgp, the engine, the job list, the music rendering of
+services.director_pipeline and NVML are replaced.
 """
 import ast
 import asyncio
@@ -34,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/maestro/src/app")
 
-import requests as http  # noqa: E402
+import maestro_llm_timeout  # noqa: E402
 import uvicorn  # noqa: E402
 from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response  # noqa: E402
@@ -90,8 +92,10 @@ ENHANCEMENT_FUNCTIONS = {
     "_apply_deferred_prompt_enhancement",
 }
 ENHANCEMENT_OPTIONAL = {"llm_enhance_prompt_options"}
+# the live statistics of the SYSTEM panel, on the GPU of gb10_nvml
+SYSTEM_FUNCTIONS = {"get_system_stats_live"}
 CONSTANTS = SONG_WRITER_CONSTANTS | ENHANCEMENT_CONSTANTS
-FUNCTIONS = SONG_WRITER_FUNCTIONS | ENHANCEMENT_FUNCTIONS
+FUNCTIONS = SONG_WRITER_FUNCTIONS | ENHANCEMENT_FUNCTIONS | SYSTEM_FUNCTIONS
 OPTIONAL = SONG_WRITER_OPTIONAL | ENHANCEMENT_OPTIONAL
 # the services settings of Maestro: the remote provider is LiteLLM behind the
 # relay of fake-llm, with the synthetic key; a test that needs the fake model
@@ -134,10 +138,10 @@ GENERATION_LOCK = threading.Lock()
 HELD_BY_TEST = threading.Event()
 # the enhancement slot keeps the writer's drafts below this directory
 APP_DIR = tempfile.mkdtemp(prefix="maestro-e2e-")
-# what the song writers did, for the tests to read: the model loads, the
-# Director's rendered tracks, and the read timeout of the provider requests;
-# unload_after_load unloads the model right after each of the next that many loads
-observed = {"loads": [], "tracks": [], "read_timeout": None, "unload_after_load": 0}
+# what the song writers did, for the tests to read: the model loads and the
+# Director's rendered tracks; unload_after_load unloads the model right after
+# each of the next that many loads
+observed = {"loads": [], "tracks": [], "unload_after_load": 0}
 
 
 def counted_load(load):
@@ -157,18 +161,6 @@ def counted_load(load):
 llm_service.load_model = counted_load(llm_service.load_model)
 
 
-def shortened_read(post):
-    # llm_service waits 600 s for an answer; a test shortens it to see the timeout
-    def short_post(*args, timeout=None, **kwargs):
-        if observed["read_timeout"] is not None and isinstance(timeout, tuple):
-            timeout = (timeout[0], observed["read_timeout"])
-        return post(*args, timeout=timeout, **kwargs)
-    return short_post
-
-
-http.post = shortened_read(http.post)
-
-
 def submit_and_wait(params, timeout_s=None, out_dir=None, job_id=None):
     # the music rendering of the Director: kept, not rendered
     observed["tracks"].append({"params": params, "out_dir": out_dir, "job_id": job_id})
@@ -176,6 +168,37 @@ def submit_and_wait(params, timeout_s=None, out_dir=None, job_id=None):
 
 
 sys.modules["services.director_pipeline"] = types.SimpleNamespace(_submit_and_wait=submit_and_wait)
+
+
+def gb10_nvml():
+    """pynvml as NVML of the NVIDIA GB10 answers for GPU 0.
+
+    Utilisation, temperature and power answer; the memory query raises
+    NVMLError_NotSupported, because that GPU uses the memory of the system.
+    The harness runs without a GPU, so this stand-in is the GPU of the
+    SYSTEM panel, which the image's /api/v1/system-stats and
+    services.live_stats read.
+    """
+    class NVMLError(Exception):
+        pass
+
+    class NVMLError_NotSupported(NVMLError):
+        pass
+
+    def not_supported(handle):
+        raise NVMLError_NotSupported("Not Supported")
+
+    return types.SimpleNamespace(
+        NVMLError=NVMLError, NVMLError_NotSupported=NVMLError_NotSupported, NVML_TEMPERATURE_GPU=0,
+        nvmlInit=lambda: None, nvmlDeviceGetHandleByIndex=lambda index: "gpu-0",
+        nvmlDeviceGetUtilizationRates=lambda handle: types.SimpleNamespace(gpu=96, memory=0),
+        nvmlDeviceGetMemoryInfo=not_supported,
+        nvmlDeviceGetTemperature=lambda handle, sensor: 61,
+        nvmlDeviceGetPowerUsage=lambda handle: 79000,  # milliwatts
+    )
+
+
+sys.modules["pynvml"] = gb10_nvml()
 
 
 @api.middleware("http")
@@ -208,8 +231,11 @@ async def ping():
 
 @api.put("/api/v1/e2e/services")
 async def set_services(request: Request):
-    # the settings of SERVICES with the given ones on top, for one test
+    # the settings of SERVICES with the given ones on top, for one test; the
+    # launcher reads services.llm_timeout_seconds once at the start, and so
+    # does the harness here, at the start of each test
     WGP.server_config["services"] = {**SERVICES, **(await request.json())}
+    maestro_llm_timeout.configure(WGP.server_config["services"])
     return WGP.server_config["services"]
 
 
@@ -222,11 +248,10 @@ def get_observed():
 
 @api.put("/api/v1/e2e/observed")
 async def reset_observed(request: Request):
-    # forgets the loads and tracks; {"read_timeout": seconds or null,
-    # "unload_after_load": the number of loads to unload after, true for one}
+    # forgets the loads and tracks; {"unload_after_load": the number of loads
+    # to unload after, true for one}
     settings = await request.json()
-    observed.update(loads=[], tracks=[], read_timeout=settings.get("read_timeout"),
-                    unload_after_load=int(settings.get("unload_after_load") or 0))
+    observed.update(loads=[], tracks=[], unload_after_load=int(settings.get("unload_after_load") or 0))
     return observed
 
 
@@ -377,6 +402,17 @@ LAUNCH_GLOBALS = {
     "_ACE_MUSIC_TERMS_VERSION": ace_music.TERMS_VERSION,
 }
 exec(compile(launch_source(), LAUNCH, "exec"), LAUNCH_GLOBALS)
+# the stored settings above answer every other GET of /api/v1/<name>, so the
+# live statistics of launch.py go before them
+ROUTES = api.router.routes
+LIVE_STATS = [route for route in ROUTES if getattr(route, "path", None) == "/api/v1/system-stats"]
+if len(LIVE_STATS) != 1:
+    raise RuntimeError(f"launch.py registers /api/v1/system-stats {len(LIVE_STATS)} times, expected once")
+ROUTES.remove(LIVE_STATS[0])
+STORED = next((index for index, route in enumerate(ROUTES) if getattr(route, "path", None) == "/api/v1/{name}"), None)
+if STORED is None:
+    raise RuntimeError("the harness registers no GET /api/v1/{name} of the stored settings to put the live statistics before")
+ROUTES.insert(STORED, LIVE_STATS[0])
 
 
 @api.post("/api/v1/e2e/deferred-enhancement")

@@ -22,9 +22,10 @@ llm_service.generate:
   `reasoning_effort`, "off" as `none`.
 - A song the model stopped at the limit (finish_reason "length", or Anthropic's
   stop_reason "max_tokens"), an answer without [STYLE] or [LYRICS], a model
-  that does not answer within the read timeout, a provider that cannot be
-  reached and a provider that refuses the request end in SongWriterError with a
-  code and the figures of the request, and so do a choice the writer does not
+  that does not answer within the read timeout (services.llm_timeout_seconds,
+  app/maestro_llm_timeout.py), a provider that cannot be reached and a
+  provider that refuses the request end in SongWriterError with a code and
+  the figures of the request, and so do a choice the writer does not
   offer, a list of models it cannot read and a provider without a model. The
   part of a song the model wrote before the limit is not returned.
 - A local model that never thinks (disable_thinking) receives Max tokens for
@@ -46,12 +47,13 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
+import maestro_llm_timeout
 import maestro_model_gate
 
 MAX_TOKENS_SETTING = "song_writer_max_tokens"
 # The default of song_writer_max_tokens: thinking plus a complete song. Measured
 # on a remote Qwen 35B-A3B: 784 answer tokens in 31 s, so 12288 tokens take
-# about 490 s, below the 600 s llm_service waits for an answer.
+# about 490 s, below the default 600 s of services.llm_timeout_seconds.
 DEFAULT_MAX_TOKENS = 12288
 REASONING = ("default", "off", "low", "medium", "high")
 # OpenAI-compatible providers, which receive reasoning_effort
@@ -410,10 +412,12 @@ def _request_failure(error, choice, llm_service, purpose=SONG):
     stalled = isinstance(cause, requests.exceptions.ConnectionError) and any(
         isinstance(argument, ReadTimeoutError) for argument in cause.args)
     if isinstance(cause, requests.exceptions.ReadTimeout) or stalled:
+        # urllib3 names the read timeout where the answer did not start; an
+        # answer that stops arriving says only "Read timed out."
         found = re.search(r"read timeout=([0-9.]+)", str(cause))
-        seconds = float(found.group(1)) if found else None
-        seconds = int(seconds) if seconds is not None and seconds.is_integer() else seconds
-        within = f"within {seconds} s" if seconds is not None else "in time"
+        seconds = float(found.group(1)) if found else float(maestro_llm_timeout.seconds())
+        seconds = int(seconds) if seconds.is_integer() else seconds
+        within = f"within {seconds} s"
         return SongWriterError(
             504, f"{purpose.prefix}.timeout",
             f"The language model did not answer {within}. Lower Max tokens or Thinking, or choose a faster model, "

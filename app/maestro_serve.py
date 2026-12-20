@@ -25,6 +25,10 @@ the image and does what Pinokio does:
 - MAESTRO_LLM_THREADS, the number of language model calls of the API that run
   at the same time (app/maestro_off_loop.py), is checked at the start; an
   invalid value stops it with the name of the variable.
+- services.llm_timeout_seconds of wgp_config.json, the seconds every request
+  of the language model waits for its answer (app/maestro_llm_timeout.py),
+  default 600, is read at the start after MAESTRO_CONFIG; an invalid value
+  stops it with the name of the setting.
 - A reverse proxy that strips a path prefix announces it in the header
   X-Forwarded-Prefix; ForwardedPrefix gives it to the application as ASGI
   root_path, which is what the classic Gradio interface builds its URLs from.
@@ -431,6 +435,33 @@ def llm_threads():
         raise ConfigurationError(str(error)) from error
 
 
+def llm_timeout(app_dir):
+    """services.llm_timeout_seconds of the configuration, checked at the start, so an invalid value stops it with its name.
+
+    Read once here, from the configuration of the deployment, so the settings
+    file of a user of the per-user homes cannot change it.
+    """
+    import maestro_llm_timeout
+
+    config_file = app_dir / CONFIG_FILENAME
+    services = {}
+    if config_file.is_file():
+        try:
+            configuration = json.loads(config_file.read_text(encoding="utf-8"))
+        except ValueError as error:  # also an integer longer than Python reads
+            raise ConfigurationError(f"{config_file} is no valid JSON: {error}") from error
+        if isinstance(configuration, dict) and isinstance(configuration.get("services"), dict):
+            services = configuration["services"]
+    try:
+        seconds = maestro_llm_timeout.configure(services)
+    except ValueError as error:
+        raise ConfigurationError(str(error)) from error
+    if maestro_llm_timeout.SETTING in services:
+        print(f"[maestro-serve] Maestro waits up to {seconds} s for each answer of the language model "
+              f"(services.{maestro_llm_timeout.SETTING})", flush=True)
+    return seconds
+
+
 def homes_settings():
     """The settings of the per-user homes, or None where MAESTRO_HOMES is unset."""
     import maestro_users
@@ -463,6 +494,7 @@ def main():
     sys.path.insert(0, str(app_dir))
     # from the copy as well, the module launch.py then uses
     llm_threads()
+    llm_timeout(app_dir)
     launch = runpy.run_path(str(app_dir / "launch.py"), run_name="maestro_launch")
     launch["install_quiet_access_filter"]()
     app = launch["api"]
