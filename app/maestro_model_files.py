@@ -3,11 +3,12 @@
 A model such as chatterbox lists "URLs": [] in its definition; its family
 handler's query_model_files names the files of a Hugging Face repository, and
 wgp.load_models downloads them with download_models("", ...). Upstream's
-pre-download in Settings never made that call, and its readiness check counted
-only checkpoint URLs, so such a model never showed as downloaded and its
-pre-download ended with «the checkpoint could not be located».
-bin/upstream-patch.py has the pre-download make the call of load_models and the
-readiness check ask `family_files_present`.
+pre-download in Settings makes that call for chatterbox alone and ends with
+«the checkpoint could not be located» where a file is missing; its readiness
+check finds each file with locate_file, also beside an incomplete copy in the
+download target, which download_models then fetches again.
+bin/upstream-patch.py has the pre-download make the call for every such model
+and name the missing files, and the readiness check ask `family_files_present`.
 """
 import os
 

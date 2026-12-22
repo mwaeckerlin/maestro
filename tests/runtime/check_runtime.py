@@ -1583,6 +1583,7 @@ def _():
     except ImportError:
         pass  # an image without the patch
     launch = functions(APP / "launch.py", ("_variant_group_filenames", "_variant_group_downloaded", "_model_weight_groups",
+                                           "_handler_model_files", "_handler_files_downloaded",
                                            "_check_model_downloaded", "_download_model_files"), namespace)
     expected = handler.query_model_files(lambda filename: [], "chatterbox", model_def)["fileList"][0]
     roots = fl.get_checkpoints_paths()
@@ -2018,6 +2019,188 @@ def _():
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "not healthy" in result.stdout
+
+
+# the HEALTHCHECK of the image
+HEALTHCHECK = ["/usr/local/bin/maestro-health"]
+# the minor page faults of a command, in a process of their own; ru_maxrss of a child counts its parent's pages before exec
+PAGES_PROBE = ("import resource, subprocess, sys\n"
+               "subprocess.run(sys.argv[1:], capture_output=True)\n"
+               "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt)\n")
+
+
+def health_check():
+    """the HEALTHCHECK of the image: (exit code, standard output, seconds)"""
+    started = time.monotonic()
+    result = subprocess.run(HEALTHCHECK, capture_output=True, text=True, timeout=30)
+    return result.returncode, result.stdout, time.monotonic() - started
+
+
+@contextlib.contextmanager
+def serving(app, host="127.0.0.1"):
+    """app served by uvicorn on host and the port of the image, as maestro_serve.main serves it, in a thread, until
+    the block ends"""
+    import uvicorn
+
+    import maestro_serve
+
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=maestro_serve.PORT, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 30
+    while not server.started and thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started, "uvicorn did not start within 30 s"
+    try:
+        yield
+    finally:
+        server.should_exit = True
+        thread.join(30)
+
+
+@check("health_probe_answers_a_server_whose_workers_wait_and_whose_generation_holds_the_interpreter")
+def _():
+    import http.client
+    import urllib.request
+
+    from fastapi import FastAPI
+    from fastapi.staticfiles import StaticFiles
+
+    import maestro_serve
+
+    # the worker threads of anyio's default limiter, which Starlette runs every synchronous route and file in
+    workers = 40
+    release, waiting, lock = threading.Event(), [0], threading.Lock()
+    api = FastAPI()
+
+    @api.get("/api/v1/waits")
+    def waits():
+        # a request in a worker thread that waits for the generation, as many requests of the interface can
+        with lock:
+            waiting[0] += 1
+        release.wait(120)
+        return {}
+
+    api.mount("/", StaticFiles(directory=str(SOURCE / "ui" / "dist"), html=True))
+    stop = threading.Event()
+
+    def generation():
+        # Python code that holds the interpreter lock between its switches, as the generation's own code does
+        while not stop.is_set():
+            sum(range(10_000))
+
+    def request():
+        connection = http.client.HTTPConnection("127.0.0.1", maestro_serve.PORT, timeout=120)
+        try:
+            connection.request("GET", "/api/v1/waits")
+            connection.getresponse().read()
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+    clients = [threading.Thread(target=request, daemon=True) for _ in range(workers + 10)]
+    busy = threading.Thread(target=generation, daemon=True)
+    with serving(maestro_serve.HealthProbe(maestro_serve.ForwardedPrefix(api))):
+        try:
+            busy.start()
+            for client in clients:
+                client.start()
+            deadline = time.monotonic() + 60
+            while waiting[0] < workers and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert waiting[0] >= workers, f"{waiting[0]} of {workers} worker threads wait"
+            # the interface at / needs a worker thread for its file, so it waits as well
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{maestro_serve.PORT}/", timeout=3)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("/ answered while every worker thread waited")
+            code, output, seconds = health_check()
+            print(f"        the health check answered in {seconds:.2f} s while {workers} worker threads waited", flush=True)
+            assert code == 0, output
+        finally:
+            stop.set()
+            release.set()
+            for client in clients:
+                client.join(30)
+            busy.join(30)
+
+
+@check("health_probe_turns_unhealthy_where_the_server_is_dead")
+def _():
+    import socket
+
+    from fastapi import FastAPI
+
+    import maestro_serve
+
+    code, output, seconds = health_check()
+    assert (code, output.strip()) == (1, "maestro-health: not healthy: Connection refused"), (code, output)
+    assert seconds < 5, seconds
+    # a process that holds the port and answers nothing: the kernel takes the connection, nobody reads it
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind(("127.0.0.1", maestro_serve.PORT))
+        listener.listen(8)
+        code, output, seconds = health_check()
+    finally:
+        listener.close()
+    assert (code, output.strip()) == (1, "maestro-health: not healthy: no answer within 10 seconds"), (code, output)
+    assert 10 <= seconds < 14, seconds
+    # a server without HealthProbe gives the path to the application, which has no such route
+    with serving(maestro_serve.ForwardedPrefix(FastAPI())):
+        code, output, _seconds = health_check()
+    assert (code, output.strip()) == (1, 'maestro-health: not healthy: the server answered "HTTP/1.1 404 Not Found"'), \
+        (code, output)
+
+
+@check("health_probe_answers_the_loopback_address_only")
+def _():
+    import http.client
+    import ipaddress
+    import socket
+
+    from fastapi import FastAPI
+
+    import maestro_serve
+
+    api = FastAPI()
+    # the application's own answer, which a request the probe does not answer gets
+    api.get(maestro_serve.HEALTH_PATH)(lambda: {"from": "app"})
+    own = socket.gethostbyname(socket.gethostname())
+    assert not ipaddress.ip_address(own).is_loopback, f"the container has no address beside the loopback: {own}"
+
+    def ask(source, headers=None):
+        # from source to the same address, so the server sees source as its client
+        connection = http.client.HTTPConnection(source, maestro_serve.PORT, timeout=10, source_address=(source, 0))
+        try:
+            connection.request("GET", maestro_serve.HEALTH_PATH, headers=headers or {})
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    # served on every address, as maestro_serve.main serves it, behind uvicorn's proxy headers, which trust 127.0.0.1
+    with serving(maestro_serve.HealthProbe(maestro_serve.ForwardedPrefix(api)), host="0.0.0.0"):
+        assert ask("127.0.0.1") == (200, b"ok\n")
+        # a client on another address reaches the application
+        assert ask(own) == (200, b'{"from":"app"}'), ask(own)
+        # and so does one that names the loopback in X-Forwarded-For, because uvicorn trusts no other peer
+        assert ask(own, {"X-Forwarded-For": "127.0.0.1"}) == (200, b'{"from":"app"}')
+
+
+@check("health_probe_touches_a_fraction_of_the_pages_python_touches")
+def _():
+    # under memory pressure every page a new process touches is read from disk again
+    measured = {}
+    for name, command in (("maestro-health", HEALTHCHECK),
+                          ("python --health", [sys.executable, str(APP / "maestro_serve.py"), "--health"])):
+        measured[name] = int(run(sys.executable, "-c", PAGES_PROBE, *command))
+    print("        page faults: " + ", ".join(f"{name} {pages}" for name, pages in measured.items()), flush=True)
+    assert measured["maestro-health"] * 10 < measured["python --health"], measured
 
 
 @check("telemetry_switched_off")
@@ -5186,6 +5369,10 @@ try:
     import maestro_llm_timeout
 except ImportError:  # an image without the read timeout setting
     pass
+try:
+    import maestro_resume
+except ImportError:  # an image without the resume after a restart
+    pass
 
 mode = sys.argv[1]
 calls = []
@@ -5213,10 +5400,12 @@ if mode == "legacy":
     maestro_serve.write_configuration = recorder("write_configuration")
 maestro_serve.main()
 umask = os.umask(0)
-outer = served[0]
-inner = outer.app
+health = served[0]
+outer = getattr(health, "app", None)
+inner = getattr(outer, "app", None)
 print(json.dumps({
-    "calls": calls, "umask": umask, "outer": type(outer).__name__, "inner": type(inner).__name__,
+    "calls": calls, "umask": umask, "health": type(health).__name__, "outer": type(outer).__name__,
+    "inner": type(inner).__name__,
     "inner_is_api": inner is api, "scoped_is_api": getattr(inner, "app", None) is api, "cwd": os.getcwd(),
     # the read timeout of the language model main() configured, None where it configured none
     "llm_timeout": getattr(sys.modules.get("maestro_llm_timeout"), "seconds", lambda: None)(),
@@ -5247,7 +5436,7 @@ def _():
         ["run_path", "launch.py", "maestro_launch"],
         ["quiet"],
     ], seen["calls"]
-    assert seen["outer"] == "ForwardedPrefix" and seen["inner_is_api"], seen
+    assert seen["health"] == "HealthProbe" and seen["outer"] == "ForwardedPrefix" and seen["inner_is_api"], seen
     assert seen["umask"] == 0o022, oct(seen["umask"])
     assert seen["cwd"] == directory, seen
 
@@ -5270,7 +5459,8 @@ def _():
         seen = run_main_probe("homes", homes_environment(
             MAESTRO_HOMES=str(homes), MAESTRO_QUEUE_DIR=str(queue), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24",
         ))
-        assert seen["outer"] == "ForwardedPrefix" and seen["inner"] == "UserScope" and seen["scoped_is_api"], seen
+        assert (seen["health"] == "HealthProbe" and seen["outer"] == "ForwardedPrefix" and seen["inner"] == "UserScope"
+                and seen["scoped_is_api"]), seen
         assert seen["calls"][-2:] == [["quiet"], ["install", True, str(queue), str(queue / "app")]], seen["calls"]
         assert seen["umask"] == 0o007, oct(seen["umask"])
         assert seen["cwd"] == str(queue / "app"), seen
@@ -5315,6 +5505,472 @@ def _():
         assert result.returncode != 0, f"the start accepted services.llm_timeout_seconds 0: {result.stdout[-1500:]}"
         assert "services.llm_timeout_seconds must be a number of seconds above 0" in result.stderr, result.stderr[-1500:]
         assert "run_path" not in result.stdout, "launch.py ran despite the invalid setting"
+
+
+@check("resume_limit_from_the_environment")
+def _():
+    # MAESTRO_RESUME_LIMIT bounds the stops a recovered job may cause; the
+    # launcher stops at the start on an invalid value, before launch.py runs
+    import maestro_resume
+
+    assert maestro_resume.limit({}) == 3
+    assert maestro_resume.limit({"MAESTRO_RESUME_LIMIT": " "}) == 3
+    assert maestro_resume.limit({"MAESTRO_RESUME_LIMIT": " 0 "}) == 0
+    assert maestro_resume.limit({"MAESTRO_RESUME_LIMIT": "5"}) == 5
+    for value in ("-1", "three", "1.5", "²", "٣"):
+        try:
+            maestro_resume.limit({"MAESTRO_RESUME_LIMIT": value})
+        except ValueError as error:
+            assert str(error) == f"MAESTRO_RESUME_LIMIT must be a whole number of at least 0, not {value!r}", error
+        else:
+            raise AssertionError(f"MAESTRO_RESUME_LIMIT={value} was accepted")
+    with tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run([sys.executable, "-c", MAIN_PROBE, "legacy", directory], capture_output=True, text=True,
+                                env=homes_environment(MAESTRO_RESUME_LIMIT="three"))
+    assert result.returncode != 0, f"the start accepted MAESTRO_RESUME_LIMIT=three: {result.stdout[-1500:]}"
+    assert "MAESTRO_RESUME_LIMIT must be a whole number of at least 0, not 'three'" in result.stderr, result.stderr[-1500:]
+    assert "run_path" not in result.stdout, "launch.py ran despite the invalid setting"
+
+
+@check("resume_relies_on_no_registered_backend")
+def _():
+    import ast
+
+    # an earlier backend in settings/agent-access/backend.json makes backend.registry() mark the recovered jobs
+    # interrupted, so resume would skip them; launch.py registers one, and its shutdown writes one, only as __main__
+    tree = ast.parse((APP / "launch.py").read_text(encoding="utf-8"))
+    mains = [node for node in tree.body if isinstance(node, ast.If)
+             and ast.unparse(node.test) in ("__name__ == '__main__'", '__name__ == "__main__"')]
+    inside = {id(node) for main in mains for node in ast.walk(main)}
+    registers = [call for call in ast.walk(tree) if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                 and call.func.attr in ("register_backend", "shutdown")
+                 and ast.unparse(call.func.value) in ("_agent_access_runtime", "_agent_access_backend")]
+    assert registers, "launch.py no longer registers its Agent Access backend through _agent_access_runtime"
+    outside = sorted(call.lineno for call in registers if id(call) not in inside)
+    assert not outside, f"launch.py registers its Agent Access backend outside __main__, at lines {outside}"
+    # maestro_serve runs launch.py under another name, so that block never runs, and registers no backend itself
+    serve = ast.parse((APP / "maestro_serve.py").read_text(encoding="utf-8"))
+    runs = [call for call in ast.walk(serve) if isinstance(call, ast.Call) and ast.unparse(call.func) == "runpy.run_path"]
+    names = [ast.literal_eval(keyword.value) for call in runs for keyword in call.keywords if keyword.arg == "run_name"]
+    assert len(runs) == 1 and len(names) == 1 and names[0] != "__main__", (len(runs), names)
+    for path in sorted(APP.glob("maestro_*.py")):
+        assert "register_backend" not in path.read_text(encoding="utf-8"), f"{path.name} registers a backend"
+
+
+# the jobs of the Studio queue as Maestro left them when it stopped, by owner: (id, owner, status, created_at, extra)
+STOPPED_QUEUE = (
+    ("job-ah", "alice", "held", 0, {"message": "Ready — enhance when queue starts"}),
+    ("job-bc", "bob", "running", 0.5, {"maestro_stops": 3}),
+    ("job-a1", "alice", "queued", 1, {}),
+    ("job-b1", "bob", "running", 2, {}),
+    # started and put back into the queue, so the archive holds it as queued with the mark of its start
+    ("job-a2", "alice", "queued", 3, {"maestro_started": True, "maestro_stops": 2}),
+    # waited in the queue, so its earlier stops do not keep it held
+    ("job-q", "bob", "queued", 4, {"maestro_stops": 5}),
+)
+
+# a _run_generation that waits for the generation slot, starts its job as upstream's does and records it, its folder,
+# its user and its parameters; it runs while hold is clear, and a job with the parameter finish completes, which the
+# terminal listener of launch.py saves
+RESTART_RUN = r'''
+def _run_generation(job_id):
+    job = _jobs[job_id]
+    with slot:
+        if try_start(job, message="Starting"):
+            ran.append((job_id, wgp.server_config.get("save_path"), maestro_users.current_user.get()))
+            run_params[job_id] = json.loads(json.dumps(job["params"]))
+            hold.wait(120)
+            if job["params"].get("finish"):
+                finish_job(job, "completed", message="Completed")
+'''
+
+# the terminal listeners restarted_launch registered in job_lifecycle, which forget_restart_listeners removes
+RESTART_LISTENERS = []
+
+
+def forget_restart_listeners():
+    from services import job_lifecycle
+
+    while RESTART_LISTENERS:
+        job_lifecycle.unregister_terminal_listener(RESTART_LISTENERS.pop())
+
+
+def register_restart_listener(listener):
+    from services import job_lifecycle
+
+    job_lifecycle.register_terminal_listener(listener)
+    RESTART_LISTENERS.append(listener)
+
+
+def restarted_launch(app, wgp, owners):
+    """launch.py after a restart over the Studio queue of app: the statements of the image's launch.py that create the
+    archive, recover the jobs, register the archive as a terminal listener and start the jobs with the server,
+    upstream's _run_held_studio_jobs and job lifecycle, and RESTART_RUN, on fake_launch"""
+    import ast
+    import types
+
+    import maestro_users
+    from services import job_lifecycle
+
+    # the module that keeps the queue runs from the app directory, as in the image, where the audit lets it write
+    keeper_file = app / "services" / "studio_enhancement.py"
+    keeper_file.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(APP / "services" / "studio_enhancement.py", keeper_file)
+    spec = importlib.util.spec_from_file_location("studio_enhancement_of_the_app", keeper_file)
+    keeper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(keeper)
+    from services.agent_access.jobs import JobRegistry
+
+    # the archive of an earlier launch writes no more, as at a restart
+    forget_restart_listeners()
+    namespace = fake_launch(wgp, owners)
+    namespace["_agent_access_backend"].registry = lambda recovered: JobRegistry(recovered)
+    hold = threading.Event()
+    hold.set()
+    namespace.update(
+        Path=Path, _app_dir=str(app), StudioJobArchive=keeper.StudioJobArchive, maestro_users=maestro_users, pushed=[],
+        slot=threading.Lock(), hold=hold, run_params={}, register_terminal_listener=register_restart_listener,
+        **{name: getattr(job_lifecycle, name) for name in ("snapshot_job", "release_held", "try_start", "finish_job")})
+    namespace["_web_push"] = types.SimpleNamespace(dispatch=lambda **message: namespace["pushed"].append(message))
+    exec(RESTART_RUN, namespace)
+    tree = ast.parse((APP / "launch.py").read_text(encoding="utf-8"))
+    wanted = {"_maestro_resume", "_studio_job_archive", "_jobs", "_run_held_studio_jobs", "startup", "listener"}
+    picked = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names = {alias.asname for alias in node.names}
+        elif isinstance(node, ast.Assign):
+            names = {target.id for target in node.targets if isinstance(target, ast.Name)}
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = {node.target.id}
+        elif isinstance(node, ast.FunctionDef):
+            names = {node.name}
+        elif isinstance(node, ast.Expr) and "_maestro_resume.resume" in ast.unparse(node):
+            names = {"startup"}
+        elif isinstance(node, ast.Expr) and ast.unparse(node) == "register_terminal_listener(_studio_job_archive.save)":
+            # the terminal listener through which a job that ended leaves the archive
+            names = {"listener"}
+        else:
+            names = set()
+        for name in names & wanted:
+            picked.setdefault(name, []).append(node)
+    counts = {name: len(picked.get(name, [])) for name in sorted(wanted)}
+    assert counts == {name: 1 for name in sorted(wanted)}, f"the image's launch.py at its top level: {counts}"
+    nodes = sorted((nodes[0] for nodes in picked.values()), key=lambda node: node.lineno)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(APP / "launch.py"), "exec"), namespace)
+    return namespace
+
+
+def stopped_queue(app):
+    """app with the Studio queue of STOPPED_QUEUE; returns the owners for fake_launch"""
+    queue = app / "settings" / "studio_queue"
+    queue.mkdir(parents=True)
+    for job_id, _owner, status, created_at, extra in STOPPED_QUEUE:
+        job = {"id": job_id, "kind": "generation", "status": status, "created_at": created_at, "message": "",
+               "params": {"prompt": job_id}, "enhancement": {"state": "complete"}, **extra}
+        (queue / f"{job_id}.json").write_text(json.dumps(job), encoding="utf-8")
+    return {job_id: f"user:{owner}" for job_id, owner, *_rest in STOPPED_QUEUE}
+
+
+def start_server(namespace):
+    """starts the server of namespace, waits for the jobs it releases, and returns the ids it released"""
+    from fastapi.testclient import TestClient
+
+    import maestro_resume
+
+    released = []
+    original = maestro_resume.resume
+
+    def resume(*arguments, **options):
+        released.extend(original(*arguments, **options)[0])
+
+    maestro_resume.resume = resume
+    try:
+        with TestClient(namespace["api"]):
+            deadline = time.time() + 30
+            while released and not namespace["pushed"] and time.time() < deadline:
+                time.sleep(0.05)
+    finally:
+        maestro_resume.resume = original
+    assert not released or namespace["pushed"], f"the jobs {released} did not finish within 30 s: {namespace['ran']}"
+    return released
+
+
+def stored_queue(app):
+    """the jobs of the Studio queue in app, as the archive holds them, by id"""
+    return {path.stem: json.loads(path.read_text(encoding="utf-8"))
+            for path in (app / "settings" / "studio_queue").glob("*.json")}
+
+
+@check("restart_starts_the_recovered_studio_jobs_in_their_order")
+def _():
+    import types
+
+    saved = os.environ.pop("MAESTRO_RESUME_LIMIT", None)
+    with tempfile.TemporaryDirectory() as directory:
+        app = Path(directory) / "app"
+        wgp = types.ModuleType("wgp")
+        wgp.server_config = {"save_path": str(Path(directory) / "outputs")}
+        stopped_queue(app)
+        try:
+            namespace = restarted_launch(app, wgp, {})
+            jobs = namespace["_jobs"]
+            # upstream holds each queued and running job at the start; nothing runs before the server starts
+            assert {job_id: (job["status"], job["message"]) for job_id, job in jobs.items()} == {
+                "job-ah": ("held", "Ready — enhance when queue starts"),
+                **{job_id: ("held", "Recovered after restart — ready to resume")
+                   for job_id in ("job-bc", "job-a1", "job-b1", "job-a2", "job-q")}}, jobs
+            assert namespace["ran"] == [], namespace["ran"]
+            assert start_server(namespace) == ["job-a1", "job-b1", "job-a2", "job-q"]
+            outputs = str(Path(directory) / "outputs")
+            assert namespace["ran"] == [(job_id, outputs, None) for job_id in ("job-a1", "job-b1", "job-a2", "job-q")], \
+                namespace["ran"]
+            held = "Held: Maestro stopped {} times while this job ran, more often than MAESTRO_RESUME_LIMIT ({}) allows. " \
+                   "Start queue runs it again."
+            assert (jobs["job-ah"]["status"], jobs["job-ah"]["message"]) == ("held", "Ready — enhance when queue starts")
+            assert (jobs["job-bc"]["status"], jobs["job-bc"]["message"]) == ("held", held.format(4, 3)), jobs["job-bc"]
+            stored = stored_queue(app)
+            assert (stored["job-ah"]["status"], stored["job-ah"]["message"]) == ("held", "Ready — enhance when queue starts")
+            assert (stored["job-bc"]["status"], stored["job-bc"]["message"], stored["job-bc"]["maestro_stops"]) == (
+                "held", held.format(4, 3), 4), stored["job-bc"]
+            # each job that ran is marked started in the archive, so a stop during its run counts
+            assert {job_id: (stored[job_id]["status"], stored[job_id].get("maestro_started"),
+                             stored[job_id].get("maestro_stops"))
+                    for job_id in ("job-a1", "job-b1", "job-a2", "job-q")} == {
+                "job-a1": ("running", True, None), "job-b1": ("running", True, 1), "job-a2": ("running", True, 3),
+                "job-q": ("running", True, 5)}, stored
+            # Maestro stops while they run; with MAESTRO_RESUME_LIMIT=1 only the job with its first stop runs again
+            os.environ["MAESTRO_RESUME_LIMIT"] = "1"
+            namespace = restarted_launch(app, wgp, {})
+            jobs = namespace["_jobs"]
+            assert start_server(namespace) == ["job-a1"]
+            assert namespace["ran"] == [("job-a1", outputs, None)], namespace["ran"]
+            stored = stored_queue(app)
+            for job_id, stops in (("job-b1", 2), ("job-a2", 4), ("job-q", 6)):
+                assert (jobs[job_id]["status"], jobs[job_id]["message"]) == ("held", held.format(stops, 1)), jobs[job_id]
+                assert (stored[job_id]["status"], stored[job_id]["maestro_stops"]) == ("held", stops), stored[job_id]
+            assert (stored["job-bc"]["status"], stored["job-bc"]["message"]) == ("held", held.format(4, 3))
+            assert (stored["job-ah"]["status"], stored["job-ah"]["message"]) == ("held", "Ready — enhance when queue starts")
+            # the next stop holds job-a1 as well, and a job held at the stop stays held
+            namespace = restarted_launch(app, wgp, {})
+            assert start_server(namespace) == [] and namespace["ran"] == []
+            stored = stored_queue(app)
+            assert (stored["job-a1"]["status"], stored["job-a1"]["maestro_stops"]) == ("held", 2), stored["job-a1"]
+            assert {job_id: job["status"] for job_id, job in stored.items()} == {job_id: "held" for job_id in stored}
+        finally:
+            forget_restart_listeners()
+            os.environ.pop("MAESTRO_RESUME_LIMIT", None)
+            if saved is not None:
+                os.environ["MAESTRO_RESUME_LIMIT"] = saved
+
+
+@check("homes_restart_starts_the_recovered_jobs_of_each_user_as_that_user")
+def _():
+    import types
+
+    import maestro_users
+
+    saved = os.environ.pop("MAESTRO_RESUME_LIMIT", None)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            homes, folders = homes_tree(directory, "alice", "bob")
+            app = Path(directory) / "app"
+            owners = stopped_queue(app)
+            # a job of carol, whose Maestro folder the operator removed, and one for which no owner is recorded
+            owners["job-q"] = "user:carol"
+            (app / "settings" / "studio_queue" / "job-o.json").write_text(json.dumps({
+                "id": "job-o", "kind": "generation", "status": "queued", "created_at": 5, "message": "",
+                "params": {"prompt": "job-o"}, "enhancement": {"state": "complete"}}), encoding="utf-8")
+            wgp = types.ModuleType("wgp")
+            wgp.server_config = maestro_users.UserConfig({"save_path": str(homes / "queue-outputs"), "services": {}})
+            namespace = restarted_launch(app, wgp, owners)
+            settings = maestro_users.settings_from_environment(homes_environment(
+                MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+            maestro_users.install_hooks(settings, str(app), [namespace])
+            maestro_users.bind_launch(namespace, wgp.server_config)
+            assert start_server(namespace) == ["job-a1", "job-b1", "job-a2", "job-q"]
+            # one queue in the order of submission, each job in the folder and as the user who submitted it
+            assert namespace["ran"] == [
+                ("job-a1", str(folders["alice"]), "alice"), ("job-b1", str(folders["bob"]), "bob"),
+                ("job-a2", str(folders["alice"]), "alice")], namespace["ran"]
+            jobs, stored = namespace["_jobs"], stored_queue(app)
+            assert (jobs["job-ah"]["status"], jobs["job-ah"]["message"]) == ("held", "Ready — enhance when queue starts")
+            assert jobs["job-bc"]["status"] == "held" and "Maestro stopped 4 times" in jobs["job-bc"]["message"]
+            # the mark of the start is written in the user's context, where the audit lets only the archive write
+            assert all(stored[job_id]["maestro_started"] is True and stored[job_id]["status"] == "running"
+                       for job_id in ("job-a1", "job-b1", "job-a2")), stored
+            # the job of a user without a folder fails through upstream's queue, with the reason, and stays for display
+            missing = "the Maestro folder of carol does not exist or is reached through a link"
+            assert jobs["job-q"]["status"] == "failed" and missing in jobs["job-q"]["error"], jobs["job-q"]
+            assert stored["job-q"]["status"] == "failed" and missing in stored["job-q"]["error"], stored["job-q"]
+            # a job without a recorded owner runs as nobody, so it stays held with the reason
+            unowned = ("Held: Maestro has no record of the user who submitted this job, so it does not start it on its "
+                       "own after the restart.")
+            assert (jobs["job-o"]["status"], jobs["job-o"]["message"]) == ("held", unowned), jobs["job-o"]
+            assert (stored["job-o"]["status"], stored["job-o"]["message"]) == ("held", unowned), stored["job-o"]
+            # the queue stays in the app directory
+            assert not list(folders["alice"].rglob("job-*")) and not list(folders["bob"].rglob("job-*"))
+    finally:
+        forget_restart_listeners()
+        if saved is not None:
+            os.environ["MAESTRO_RESUME_LIMIT"] = saved
+
+
+# ordinary Studio jobs as they are submitted, without enhancement: (id, status, created_at, owner, parameters)
+SUBMITTED_JOBS = (
+    ("job-held", "held", 1, "alice", {"prompt": "a lighthouse at dusk", "model_type": "ltx2", "seed": 7,
+                                     "resolution": "1280x720", "_deferred_generation_prepare": True}),
+    ("job-done", "queued", 2, "bob", {"prompt": "a quiet harbour", "model_type": "wan", "seed": 10, "finish": True}),
+    ("job-run", "queued", 3, "bob", {"prompt": "waves on rocks", "model_type": "ltx2", "seed": 8,
+                                    "image_start": "uploads/rock.png", "video_length": 121}),
+    ("job-wait", "queued", 4, "alice", {"prompt": "gulls over the sea", "model_type": "wan", "seed": 9,
+                                       "activated_loras": ["gulls.safetensors"]}),
+)
+
+
+def submitted_job(job_id, status, created_at, params, out_dir):
+    """a Studio job as launch.py's _prepare_generation_submission registers it"""
+    return {"id": job_id, "status": status, "show_in_gallery": status != "held", "progress": 0, "step": 0,
+            "total_steps": 0, "phase": "", "created_at": created_at, "client_submission_id": None,
+            "message": "Ready - waiting for Start Queue" if status == "held" else "Queued",
+            "params": json.loads(json.dumps(params)), "output_files": [], "error": None, "workspace": "default",
+            "out_dir": out_dir}
+
+
+def submit_and_stop(namespace, app, homes_of=None):
+    """submits SUBMITTED_JOBS to the running server of namespace as their owners, the way launch.py starts them, and
+    returns a copy of the Studio queue as Maestro leaves it when it stops while job-run runs and job-wait waits"""
+    jobs, run = namespace["_jobs"], namespace["_run_generation"]
+
+    def as_owner(owner, function, *arguments):
+        if homes_of is None:
+            return function(*arguments)
+        with as_user(owner, homes_of[owner]):
+            return function(*arguments)
+
+    def submit(job_id, status, created_at, owner, params):
+        as_owner(owner, jobs.__setitem__, job_id,
+                 submitted_job(job_id, status, created_at, params, namespace["wgp"].server_config.get("save_path")))
+
+    workers = []
+    for job_id, status, created_at, owner, params in SUBMITTED_JOBS:
+        if job_id == "job-run":
+            namespace["hold"].clear()
+        submit(job_id, status, created_at, owner, params)
+        if status == "queued":
+            worker = threading.Thread(target=run, args=(job_id,), daemon=True)
+            worker.start()
+            workers.append(worker)
+            if job_id == "job-done":
+                worker.join(30)
+    queue = app / "settings" / "studio_queue"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (jobs["job-run"]["status"] == "running" and (queue / "job-wait.json").is_file()
+                                              and stored_queue(app).get("job-run", {}).get("maestro_started")):
+        time.sleep(0.05)
+    stopped = Path(str(app) + "-stopped")
+    shutil.copytree(queue, stopped / "settings" / "studio_queue")
+    namespace["hold"].set()
+    for worker in workers:
+        worker.join(30)
+    return stopped
+
+
+def check_kept_queue(stopped, out_dir):
+    """the Studio queue Maestro left: each held, waiting and running job with all its parameters, none that completed"""
+    stored = stored_queue(stopped)
+    assert sorted(stored) == ["job-held", "job-run", "job-wait"], sorted(stored)
+    submitted = {job_id: (status, params) for job_id, status, _created, _owner, params in SUBMITTED_JOBS}
+    for job_id, status in (("job-held", "held"), ("job-run", "running"), ("job-wait", "queued")):
+        job = stored[job_id]
+        assert (job["status"], job["params"], job["out_dir"], job["maestro_kept"]) == (
+            status, submitted[job_id][1], out_dir, True), job
+    assert stored["job-run"]["maestro_started"] is True and "maestro_started" not in stored["job-wait"], stored
+
+
+@check("restart_keeps_the_ordinary_studio_jobs_with_their_parameters")
+def _():
+    import types
+
+    import maestro_resume
+
+    saved = os.environ.pop("MAESTRO_RESUME_LIMIT", None)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / "app"
+            outputs = str(Path(directory) / "outputs")
+            wgp = types.ModuleType("wgp")
+            wgp.server_config = {"save_path": outputs}
+            namespace = restarted_launch(app, wgp, {})
+            assert start_server(namespace) == []
+            stopped = submit_and_stop(namespace, app)
+            check_kept_queue(stopped, outputs)
+            # a job of a Director pipeline and a job of another kind run in their own flows, so none is kept
+            archive = namespace["_studio_job_archive"]
+            for job_id, extra in (("job-pipeline", {"params": {"prompt": "a", "_director_pipeline_id": "p1"}}),
+                                  ("job-export", {"kind": "editor_export", "params": {}})):
+                job = {"id": job_id, "status": "queued", "created_at": 5, **extra}
+                maestro_resume.keep(archive, job, ("queued",))
+                assert maestro_resume.KEPT not in job and not (app / "settings" / "studio_queue" / f"{job_id}.json").exists()
+            # after the restart the waiting and the running job run again with the same parameters, in their order;
+            # the job its user queued held stays held
+            namespace = restarted_launch(stopped, wgp, {})
+            jobs = namespace["_jobs"]
+            assert {job_id: (job["status"], job["message"]) for job_id, job in jobs.items()} == {
+                "job-held": ("held", "Ready - waiting for Start Queue"),
+                "job-run": ("held", "Recovered after restart — ready to resume"),
+                "job-wait": ("held", "Recovered after restart — ready to resume")}, jobs
+            assert start_server(namespace) == ["job-run", "job-wait"]
+            assert [job_id for job_id, *_rest in namespace["ran"]] == ["job-run", "job-wait"], namespace["ran"]
+            submitted = {job_id: params for job_id, _status, _created, _owner, params in SUBMITTED_JOBS}
+            assert namespace["run_params"] == {job_id: submitted[job_id] for job_id in ("job-run", "job-wait")}, \
+                namespace["run_params"]
+            assert jobs["job-held"]["status"] == "held"
+    finally:
+        forget_restart_listeners()
+        if saved is not None:
+            os.environ["MAESTRO_RESUME_LIMIT"] = saved
+
+
+@check("homes_restart_keeps_the_ordinary_jobs_of_each_user_and_runs_them_as_that_user")
+def _():
+    import types
+
+    import maestro_users
+
+    saved = os.environ.pop("MAESTRO_RESUME_LIMIT", None)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            homes, folders = homes_tree(directory, "alice", "bob")
+            app = Path(directory) / "app"
+            owners = {job_id: f"user:{owner}" for job_id, _status, _created, owner, _params in SUBMITTED_JOBS}
+            settings = maestro_users.settings_from_environment(homes_environment(
+                MAESTRO_HOMES=str(homes), MAESTRO_TRUSTED_PROXIES="10.0.1.0/24"))
+
+            def launched(app_dir):
+                wgp = types.ModuleType("wgp")
+                wgp.server_config = maestro_users.UserConfig({"save_path": str(homes / "queue-outputs"), "services": {}})
+                namespace = restarted_launch(app_dir, wgp, owners)
+                maestro_users.install_hooks(settings, str(app_dir), [namespace])
+                maestro_users.bind_launch(namespace, wgp.server_config)
+                return namespace
+
+            namespace = launched(app)
+            assert start_server(namespace) == []
+            # each user submits in his own request; the archive writes in the queue directory, as for every user
+            stopped = submit_and_stop(namespace, app, folders)
+            check_kept_queue(stopped, str(homes / "queue-outputs"))
+            assert not list(folders["alice"].rglob("job-*")) and not list(folders["bob"].rglob("job-*"))
+            namespace = launched(stopped)
+            assert start_server(namespace) == ["job-run", "job-wait"]
+            # each job runs again in the folder and as the user who submitted it
+            assert [entry[:3] for entry in namespace["ran"]] == [
+                ("job-run", str(folders["bob"]), "bob"), ("job-wait", str(folders["alice"]), "alice")], namespace["ran"]
+            assert namespace["_jobs"]["job-held"]["status"] == "held"
+    finally:
+        forget_restart_listeners()
+        if saved is not None:
+            os.environ["MAESTRO_RESUME_LIMIT"] = saved
 
 
 @check("homes_rely_on_upstream_names")

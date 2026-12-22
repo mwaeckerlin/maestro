@@ -3,6 +3,20 @@
 # stage mwaeckerlin/ubuntu-scratch, the Ubuntu counterparts of very-base and
 # scratch.
 
+#### static: the two programs of the image that are linked statically ####
+FROM mwaeckerlin/ubuntu-very-base AS static
+RUN apt-get update && $PKG_INSTALL build-essential
+# the program that starts a program of a user under his Landlock rule set
+# (per-user homes): setpriv of util-linux takes no rule set Maestro built and
+# knows no access right after truncate; linked statically, so no library path
+# of the program's environment reaches it
+COPY bin/landlock-exec.c /opt/maestro/bin/landlock-exec.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/maestro-landlock-exec /opt/maestro/bin/landlock-exec.c
+# the HEALTHCHECK: linked statically, so a check under memory pressure loads no
+# interpreter and no library
+COPY bin/maestro-health.c /opt/maestro/bin/maestro-health.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/maestro-health /opt/maestro/bin/maestro-health.c
+
 #### build: the upstream source and its Python environment ####
 FROM mwaeckerlin/ubuntu-very-base AS build
 RUN apt-get update && $PKG_INSTALL ca-certificates curl git python3 build-essential nodejs npm ffmpeg libgl1 libglib2.0-0 libportaudio2
@@ -59,12 +73,6 @@ RUN rm -rf app/postprocessing/seedvc/.git
 RUN python3 /opt/maestro/bin/upstream-install.py foreign-libraries
 # DejaVu Sans, the font the editor's export names for its titles on Linux
 RUN apt-get update && $PKG_INSTALL fonts-dejavu-core
-# the program that starts a program of a user under his Landlock rule set
-# (per-user homes): setpriv of util-linux takes no rule set Maestro built and
-# knows no access right after truncate; linked statically, so no library path
-# of the program's environment reaches it
-COPY bin/landlock-exec.c /opt/maestro/bin/landlock-exec.c
-RUN gcc -O2 -Wall -Wextra -Werror -static -o /usr/local/bin/maestro-landlock-exec /opt/maestro/bin/landlock-exec.c
 WORKDIR /opt/maestro/src/ui
 RUN --mount=type=cache,id=/home/somebody/.npm,target=/root/.npm npm ci
 # The song writer settings of the Write Song panel and of the prompt enhancement
@@ -90,14 +98,18 @@ COPY app/maestro_serve.py app/maestro_serve.py
 # prompt enhancement, the gate between generations and a change of the model,
 # the pre-download of models without checkpoint URLs, and the per-user homes
 # with their video decoder, which reads a video in a process of its own, the
-# read timeout of the language model, and the values of the GPU
-COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/maestro_video_decoder.py app/maestro_llm_timeout.py app/maestro_gpu_stats.py app/
+# read timeout of the language model, the values of the GPU, and the start of
+# the Studio jobs recovered after a restart
+COPY app/maestro_off_loop.py app/maestro_song_writer.py app/maestro_enhancer.py app/maestro_model_gate.py app/maestro_model_files.py app/maestro_users.py app/maestro_routes.py app/maestro_video_decoder.py app/maestro_llm_timeout.py app/maestro_gpu_stats.py app/maestro_resume.py app/
 RUN python3 /opt/maestro/bin/upstream-patch.py launch
+# the Studio jobs Maestro recovers after a restart start with the server
+RUN python3 /opt/maestro/bin/upstream-patch.py resume
 # every request of the language model waits as long as services.llm_timeout_seconds says
 RUN python3 /opt/maestro/bin/upstream-patch.py llm
 # a value of the GPU that NVML refuses, such as the memory of the GB10, loses only that value
 RUN python3 /opt/maestro/bin/upstream-patch.py gpu
 RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
+COPY --from=static /usr/local/bin/maestro-landlock-exec /usr/local/bin/maestro-health /usr/local/bin/
 
 # The runtime closure for the final stage: the shared libraries of every
 # binary in /opt/maestro, ffmpeg for the media pipeline with the fonts of the
@@ -106,7 +118,7 @@ RUN "${VIRTUAL_ENV}/bin/python" -m compileall -q app
 # its CUDA launchers with the C compiler when a model runs for the first time.
 RUN python3 /opt/maestro/bin/collect-runtime.py /runtime \
       --scan /opt/maestro \
-      --files /usr/bin/ffmpeg /usr/bin/ffprobe /usr/share/fonts/truetype/dejavu /usr/local/bin/maestro-landlock-exec \
+      --files /usr/bin/ffmpeg /usr/bin/ffprobe /usr/share/fonts/truetype/dejavu /usr/local/bin/maestro-landlock-exec /usr/local/bin/maestro-health \
               /usr/bin/git /usr/lib/git-core /usr/share/git-core \
               /usr/bin/gcc /usr/bin/cc \
               /etc/ssl/certs /usr/share/ca-certificates \
@@ -158,10 +170,10 @@ ENV CONTAINERNAME="maestro" \
     NVIDIA_DRIVER_CAPABILITIES="compute,utility,video"
 EXPOSE 42003
 VOLUME ["/models", "/output", "/state"]
-# The engine import takes minutes on a first start; the interface at / answers
-# only once everything is up.
+# The engine import takes minutes on a first start; the server listens only
+# once everything is up.
 HEALTHCHECK --interval=30s --timeout=15s --start-period=900s --retries=3 \
-    CMD ["/opt/maestro/venv/bin/python", "/opt/maestro/src/app/maestro_serve.py", "--health"]
+    CMD ["/usr/local/bin/maestro-health"]
 WORKDIR /state
 ENTRYPOINT ["/opt/maestro/venv/bin/python", "/opt/maestro/src/app/maestro_serve.py"]
 COPY --from=install /runtime/ /

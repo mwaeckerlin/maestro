@@ -434,5 +434,5 @@ if __name__ == "__main__":
             "POST /api/v1/e2e/drafts": maestro_routes.PER_USER, "POST /api/v1/e2e/editor-export": maestro_routes.PER_USER,
             "POST /api/v1/e2e/compile-caches": maestro_routes.PER_USER})
     asyncio.run(uvicorn.Server(uvicorn.Config(
-        maestro_serve.ForwardedPrefix(app), host=maestro_serve.HOST, port=maestro_serve.PORT,
+        maestro_serve.HealthProbe(maestro_serve.ForwardedPrefix(app)), host=maestro_serve.HOST, port=maestro_serve.PORT,
     )).serve())

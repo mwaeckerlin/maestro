@@ -4,6 +4,7 @@
 Usage, from the root of the upstream source:
 
     upstream-patch.py launch   the API in app/launch.py
+    upstream-patch.py resume   the Studio jobs app/launch.py recovers after a restart
     upstream-patch.py llm      the read timeout of the language model in app/services/llm_service.py
     upstream-patch.py gpu      the GPU values of app/services/live_stats.py and app/shared/utils/stats.py
     upstream-patch.py ui       the Write Song panel, the prompt enhancement settings and the SYSTEM panel in ui/src
@@ -34,6 +35,22 @@ The pre-download of Settings fetches the family files of a model without
 checkpoint URLs, such as chatterbox, as wgp.load_models does, names the files
 still missing afterwards, and its readiness check finds them through
 maestro_model_files.family_files_present.
+
+resume: the archive of the Studio queue that launch.py recovers at its start
+goes through maestro_resume.recover, which notes the jobs upstream's
+StudioJobArchive.recover holds because Maestro stopped while they were queued
+or running, and the server's startup runs maestro_resume.resume, which
+releases them and runs them through _run_held_studio_jobs. StudioJobArchive of
+app/services/studio_enhancement.py keeps an ordinary generation job that
+maestro_resume marks with all its parameters while it is held, queued or
+running, removes it once it ends unless upstream keeps it for display, and
+recovers it like a job with enhancement. Where launch.py no longer recovers
+the archive into its jobs in one statement, StudioJobArchive no longer has one
+place for each of these steps or no longer holds a queued or running job,
+launch.py no longer registers the archive's save as a terminal listener once
+or starts a thread of _run_generation with more than the job id, or
+JobRegistry of app/services/agent_access/jobs.py no longer calls _on_insert,
+the build stops with the file and the place.
 
 llm: every request of llm_service to a chat completion address or to
 Anthropic's messages waits for the answer as long as the setting
@@ -79,6 +96,23 @@ LLM_TIMEOUT_CALL = LLM_TIMEOUT_FUNCTION + "({original})"
 # llama-server's read and write timeout, --timeout, is 600 seconds by default
 LLAMA_SERVER_TIMEOUT = 'cmd += ["--timeout", _maestro_llm_timeout.server_timeout()]'
 
+STUDIO_ENHANCEMENT = SERVICES / "studio_enhancement.py"
+ARCHIVE_CLASS = "StudioJobArchive"
+RESUME_IMPORT = "import maestro_resume as _maestro_resume"
+RESUME_RECOVER = "_maestro_resume.recover({archive})"
+RESUME_START = 'api.add_event_handler("startup", lambda: _maestro_resume.resume(globals(), {archive}, {jobs}))\n'
+# what maestro_resume.resume takes from launch.py
+RESUME_NAMES = {"api", "_run_generation", "_run_held_studio_jobs", "release_held", "snapshot_job", "try_start"}
+# the registry of launch.py's jobs, whose _on_insert maestro_resume extends
+JOB_REGISTRY = SERVICES / "agent_access" / "jobs.py"
+# StudioJobArchive keeps an ordinary generation job maestro_resume marks with all its parameters until it ends
+KEEP_ELIGIBLE = "({test}) or _maestro_resume.kept({job})"
+KEEP_RECORD = "{test} or _maestro_resume.kept({job})"
+KEEP_STATE = "{job}.get('enhancement') and ({test})"
+KEEP_LEAVES = ("{indent}if _maestro_resume.leaves({job}) and not self._eligible({job}):\n"
+               "{indent}    self.remove({job}['id'])\n"
+               "{indent}    return\n")
+
 LIVE_STATS = SERVICES / "live_stats.py"
 CLASSIC_STATS = Path("app/shared/utils/stats.py")
 GPU_IMPORT = "import maestro_gpu_stats as _maestro_gpu_stats"
@@ -109,6 +143,7 @@ FAMILY_DOWNLOAD = (
     "{indent}    _maestro_model_files.require_family_files(wgp, {model_type})\n"
 )
 FAMILY_READY = "_maestro_model_files.family_files_present(wgp, {model_type})"
+HANDLER_FILES_READY = "_handler_files_downloaded"
 # calls that run their callable argument outside the event loop
 OFFLOADING_CALLS = {"to_thread", "run_in_threadpool", "run_in_executor", "submit", "Thread", "create_task", IN_THREAD}
 # where a call of the language model starts: loading it, generating with it, and
@@ -584,15 +619,222 @@ def patch_family_downloads(tree, edits):
                       FAMILY_DOWNLOAD.format(indent=indent, files=files.args[0].id, model_type=model_type))
 
     ready = function_named(tree, MODEL_READY)
-    missing = [node.body[0].value for node in ast.walk(ready)
-               if isinstance(node, ast.If) and isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
-               and isinstance(node.test.operand, ast.Name) and node.test.operand.id == "groups"
-               and len(node.body) == 1 and isinstance(node.body[0], ast.Return)
-               and isinstance(node.body[0].value, ast.Constant) and node.body[0].value.value is False]
-    if len(missing) != 1:
-        fail(f"{MODEL_READY} in {LAUNCH} has {len(missing)} places 'if not groups: return False', expected one")
-    edits.replace((missing[0].lineno, missing[0].col_offset), (missing[0].end_lineno, missing[0].end_col_offset),
-                  FAMILY_READY.format(model_type=ready.args.args[0].arg))
+    model_type = ready.args.args[0].arg
+    refusals = [node for node in ast.walk(ready) if isinstance(node, ast.If) and len(node.body) == 1
+                and isinstance(node.body[0], ast.Return) and isinstance(node.body[0].value, ast.Constant)
+                and node.body[0].value.value is False]
+    # an older upstream calls a model without weight groups missing
+    missing = [node.body[0].value for node in refusals if isinstance(node.test, ast.UnaryOp)
+               and isinstance(node.test.op, ast.Not) and isinstance(node.test.operand, ast.Name)
+               and node.test.operand.id == "groups"]
+    # a newer one checks the files of chatterbox's handler with locate_file alone
+    handled = [node.test for node in refusals if any(
+        isinstance(call, ast.Call) and call_name(call) == HANDLER_FILES_READY for call in ast.walk(node.test))]
+    if len(missing) + len(handled) != 1:
+        fail(f"{MODEL_READY} in {LAUNCH} has {len(missing)} places 'if not groups: return False' and {len(handled)} "
+             f"places 'if ... {HANDLER_FILES_READY}(...): return False', expected one")
+    place, text = ((missing[0], FAMILY_READY) if missing else (handled[0], "not " + FAMILY_READY))
+    edits.replace((place.lineno, place.col_offset), (place.end_lineno, place.end_col_offset),
+                  text.format(model_type=model_type))
+
+
+# --- the Studio jobs recovered after a restart ------------------------------------------
+
+
+def holds_queued_and_running(test):
+    """True for the test <job>['status'] in {'queued', 'running'}."""
+    return (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In)
+            and isinstance(test.comparators[0], ast.Set)
+            and {getattr(item, "value", None) for item in test.comparators[0].elts} == {"queued", "running"})
+
+
+def check_archive_recovery():
+    """Stop where StudioJobArchive.recover no longer turns a saved queued or running job into held."""
+    source = read(STUDIO_ENHANCEMENT)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        fail(f"{STUDIO_ENHANCEMENT} does not parse ({error.msg}, line {error.lineno}), so its recovery is unknown")
+    methods = [node for archive in tree.body if isinstance(archive, ast.ClassDef) and archive.name == ARCHIVE_CLASS
+               for node in archive.body if isinstance(node, ast.FunctionDef) and node.name == "recover"]
+    if len(methods) != 1:
+        fail(f"{STUDIO_ENHANCEMENT} has {len(methods)} methods {ARCHIVE_CLASS}.recover, expected one")
+    holds = [node for node in ast.walk(methods[0]) if isinstance(node, ast.If) and holds_queued_and_running(node.test)
+             and any(isinstance(call, ast.Call) and call_name(call) == "update" and any(
+                 keyword.arg == "status" and getattr(keyword.value, "value", None) == "held" for keyword in call.keywords)
+                 for statement in node.body for call in ast.walk(statement))]
+    if len(holds) != 1:
+        fail(f"{ARCHIVE_CLASS}.recover of {STUDIO_ENHANCEMENT} (line {methods[0].lineno}) no longer holds a saved job "
+             "whose status is queued or running, which maestro_resume starts again")
+
+
+def check_registry_insert():
+    """Stop where Agent Access's JobRegistry no longer calls _on_insert for a job that enters it."""
+    source = read(JOB_REGISTRY)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        fail(f"{JOB_REGISTRY} does not parse ({error.msg}, line {error.lineno}), so its registry is unknown")
+    setters = [node for registry in tree.body if isinstance(registry, ast.ClassDef) and registry.name == "JobRegistry"
+               for node in registry.body if isinstance(node, ast.FunctionDef) and node.name == "__setitem__"]
+    if len(setters) != 1 or not any(isinstance(call, ast.Call) and ast.unparse(call.func) == "self._on_insert"
+                                    for call in ast.walk(setters[0])):
+        fail(f"JobRegistry.__setitem__ of {JOB_REGISTRY} no longer calls self._on_insert, through which "
+             "maestro_resume keeps a job queued held")
+
+
+def check_job_flow(tree, archive):
+    """Stop where launch.py no longer removes a kept job through its terminal listener, or starts a Studio job with
+    more than its id, which is how maestro_resume keeps a queued job."""
+    listeners = [node.value for node in tree.body if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                 and call_name(node.value) == "register_terminal_listener"
+                 and [ast.unparse(argument) for argument in node.value.args] == [f"{archive}.save"]
+                 and not node.value.keywords]
+    if len(listeners) != 1:
+        fail(f"{LAUNCH} registers {archive}.save as a terminal listener {len(listeners)} times at its top level, "
+             "expected once: through it a kept job leaves the archive when it ends")
+    starts = [call for call in ast.walk(tree) if isinstance(call, ast.Call) and call_name(call) == "Thread"
+              and any(keyword.arg == "target" and ast.unparse(keyword.value) == "_run_generation"
+                      for keyword in call.keywords)]
+    if not starts:
+        fail(f"{LAUNCH} starts no thread of _run_generation, where maestro_resume keeps a queued job")
+    for call in starts:
+        arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+        given = arguments.get("args")
+        if call.args or "kwargs" in arguments or not (isinstance(given, ast.Tuple) and len(given.elts) == 1):
+            fail(f"{LAUNCH} starts _run_generation at line {call.lineno} with more than the job id, "
+                 "where maestro_resume keeps a queued job by its id alone")
+
+
+def archive_method(archive, name):
+    methods = [node for node in archive.body if isinstance(node, ast.FunctionDef) and node.name == name]
+    if len(methods) != 1:
+        fail(f"{STUDIO_ENHANCEMENT} has {len(methods)} methods {ARCHIVE_CLASS}.{name}, expected one")
+    return methods[0]
+
+
+def enhancement_state(node):
+    """The name of the job in <job>['enhancement']['state'], or None."""
+    if (isinstance(node, ast.Subscript) and getattr(node.slice, "value", None) == "state"
+            and isinstance(node.value, ast.Subscript) and getattr(node.value.slice, "value", None) == "enhancement"
+            and isinstance(node.value.value, ast.Name)):
+        return node.value.value.id
+    return None
+
+
+def span(node):
+    return (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
+
+
+def patch_archive():
+    """The source of studio_enhancement.py whose StudioJobArchive keeps the jobs maestro_resume marks."""
+    source = read(STUDIO_ENHANCEMENT)
+    if RESUME_IMPORT in source:
+        fail(f"{STUDIO_ENHANCEMENT} is patched for the restart already")
+    tree = ast.parse(source)
+    archives = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == ARCHIVE_CLASS]
+    if len(archives) != 1:
+        fail(f"{STUDIO_ENHANCEMENT} has {len(archives)} classes {ARCHIVE_CLASS}, expected one")
+    edits = Edits(source, STUDIO_ENHANCEMENT)
+    eligible = archive_method(archives[0], "_eligible")
+    returns = [node for node in ast.walk(eligible) if isinstance(node, ast.Return)]
+    if len(returns) != 1 or returns[0].value is None or not eligible.args.args:
+        fail(f"{ARCHIVE_CLASS}._eligible of {STUDIO_ENHANCEMENT} (line {eligible.lineno}) no longer decides in one "
+             "return which jobs the archive keeps")
+    value = returns[0].value
+    edits.replace(*span(value), KEEP_ELIGIBLE.format(test=edits.text(*span(value)), job=eligible.args.args[-1].arg))
+
+    save = archive_method(archives[0], "save")
+    locks = [node for node in save.body if isinstance(node, ast.With)]
+    if len(save.args.args) < 2 or len(locks) != 1:
+        fail(f"{ARCHIVE_CLASS}.save of {STUDIO_ENHANCEMENT} (line {save.lineno}) no longer writes a job in one with "
+             "block")
+    job = save.args.args[1].arg
+    first = locks[0].body[0]
+    edits.insert_line(first.lineno, KEEP_LEAVES.format(indent=indentation(edits.lines, first.lineno), job=job))
+    records = [node.test for node in ast.walk(save)
+               if isinstance(node, ast.If) and ast.unparse(node.test) == f"{job}.get('enhancement')"]
+    if len(records) != 1:
+        fail(f"{ARCHIVE_CLASS}.save of {STUDIO_ENHANCEMENT} (line {save.lineno}) has {len(records)} places "
+             f"'if {job}.get(\"enhancement\"):', where it writes a job with all its parameters, expected one")
+    edits.replace(*span(records[0]), KEEP_RECORD.format(test=edits.text(*span(records[0])), job=job))
+
+    recover = archive_method(archives[0], "recover")
+    states = [(node.test, name) for node in ast.walk(recover) if isinstance(node, ast.If)
+              for name in {enhancement_state(part) for part in ast.walk(node.test)} - {None}]
+    if len(states) != 1:
+        fail(f"{ARCHIVE_CLASS}.recover of {STUDIO_ENHANCEMENT} (line {recover.lineno}) has {len(states)} places "
+             "'if <job>['enhancement']['state'] ...', which a job without enhancement passes, expected one")
+    test, job = states[0]
+    edits.replace(*span(test), KEEP_STATE.format(job=job, test=edits.text(*span(test))))
+    insert_import(tree, edits, STUDIO_ENHANCEMENT, RESUME_IMPORT)
+    patched = edits.apply()
+    ast.parse(patched)
+    return patched
+
+
+def module_names(tree):
+    """The names a module defines at its top level: functions, classes, assignments and imports."""
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names |= {alias.asname or alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            names |= assigned([node])
+    return names
+
+
+def patch_resume():
+    source = read(LAUNCH)
+    if RESUME_IMPORT in source:
+        fail(f"{LAUNCH} is patched for the restart already")
+    check_archive_recovery()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        fail(f"{LAUNCH} does not parse ({error.msg}, line {error.lineno}), so its recovery is unknown")
+    archives = [target.id for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
+                and isinstance(node.value, ast.Call) and call_name(node.value) == ARCHIVE_CLASS
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target]) if isinstance(target, ast.Name)]
+    if len(archives) != 1:
+        fail(f"{LAUNCH} creates {len(archives)} {ARCHIVE_CLASS} at its top level, expected one")
+    archive = archives[0]
+    recoveries = [(statement, call) for statement in tree.body for call in ast.walk(statement)
+                  if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "recover"
+                  and isinstance(call.func.value, ast.Name) and call.func.value.id == archive
+                  and not call.args and not call.keywords]
+    if len(recoveries) != 1:
+        fail(f"{LAUNCH} calls {archive}.recover() {len(recoveries)} times at its top level, expected once")
+    statement, call = recoveries[0]
+    targets = (statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+               if isinstance(statement, ast.AnnAssign) else [])
+    if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+        fail(f"{LAUNCH} recovers {archive} at line {call.lineno} outside an assignment of the jobs to one name")
+    jobs = targets[0].id
+    missing = RESUME_NAMES - module_names(tree)
+    if missing:
+        fail(f"{LAUNCH} has no {', '.join(sorted(missing))}, which maestro_resume takes")
+    if not any("api" in assigned([node]) for node in tree.body
+               if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.end_lineno < statement.lineno):
+        fail(f"{LAUNCH} creates api after line {statement.lineno}, where the jobs recovered at the start are assigned")
+    check_job_flow(tree, archive)
+    check_registry_insert()
+    kept = patch_archive()
+    edits = Edits(source)
+    edits.replace((call.lineno, call.col_offset), (call.end_lineno, call.end_col_offset),
+                  RESUME_RECOVER.format(archive=archive))
+    edits.insert_line(statement.end_lineno + 1, RESUME_START.format(archive=archive, jobs=jobs))
+    insert_import(tree, edits, LAUNCH, RESUME_IMPORT)
+    patched = edits.apply()
+    ast.parse(patched)
+    LAUNCH.write_text(patched, encoding="utf-8")
+    STUDIO_ENHANCEMENT.write_text(kept, encoding="utf-8")
+    print(f"upstream-patch: {LAUNCH}: the jobs {archive}.recover() holds at line {call.lineno} start with the server",
+          flush=True)
+    print(f"upstream-patch: {STUDIO_ENHANCEMENT}: {ARCHIVE_CLASS} keeps every job maestro_resume marks with all its "
+          "parameters until it ends", flush=True)
 
 
 # --- the read timeout of the language model ------------------------------------------
@@ -962,7 +1204,7 @@ def patch_ui():
 
 
 def main(argv):
-    actions = {"launch": patch_launch, "llm": patch_llm, "gpu": patch_gpu, "ui": patch_ui}
+    actions = {"launch": patch_launch, "resume": patch_resume, "llm": patch_llm, "gpu": patch_gpu, "ui": patch_ui}
     if len(argv) != 2 or argv[1] not in actions:
         fail(f"usage: {argv[0]} {'|'.join(actions)}")
     actions[argv[1]]()

@@ -25,10 +25,15 @@ the image and does what Pinokio does:
 - MAESTRO_LLM_THREADS, the number of language model calls of the API that run
   at the same time (app/maestro_off_loop.py), is checked at the start; an
   invalid value stops it with the name of the variable.
+- MAESTRO_RESUME_LIMIT, how often Maestro starts a Studio job again on its own
+  after Maestro stopped while the job ran (app/maestro_resume.py), is checked
+  at the start; an invalid value stops it with the name of the variable.
 - services.llm_timeout_seconds of wgp_config.json, the seconds every request
   of the language model waits for its answer (app/maestro_llm_timeout.py),
   default 600, is read at the start after MAESTRO_CONFIG; an invalid value
   stops it with the name of the setting.
+- HealthProbe answers the HEALTHCHECK of the image, bin/maestro-health, on the
+  event loop of the server, before any other part of Maestro sees the request.
 - A reverse proxy that strips a path prefix announces it in the header
   X-Forwarded-Prefix; ForwardedPrefix gives it to the application as ASGI
   root_path, which is what the classic Gradio interface builds its URLs from.
@@ -42,6 +47,7 @@ the image and does what Pinokio does:
 Tailscale, which the Pinokio launcher refreshes at every start, is not started:
 the image is reached through the network it is deployed in.
 """
+import ipaddress
 import json
 import os
 import runpy
@@ -84,6 +90,8 @@ WGP_ARGV = ["wgp.py", "--multiple-images"]
 # reached from outside is the port mapping of the deployment.
 HOST = "0.0.0.0"
 PORT = 42003
+# the path bin/maestro-health asks, answered by HealthProbe
+HEALTH_PATH = "/maestro-health"
 # Maestro's output folders; with per-user homes they stay the outputs link of
 # the app directory, which leads into the queue directory, and each request
 # gets the folder of its user (app/maestro_users.py)
@@ -143,6 +151,41 @@ class ForwardedPrefix:
             await send(message)
 
         await self.app(scope, receive, send_with_prefix)
+
+
+class HealthProbe:
+    """ASGI middleware: answers the HEALTHCHECK of the image on the event loop.
+
+    bin/maestro-health asks HEALTH_PATH from inside the container. The answer
+    comes from here, without a worker thread and without a file, so a
+    generation that keeps the worker threads busy or a file system under
+    memory pressure does not delay it; it shows that the server takes
+    connections and that its event loop runs. Every other request, and this
+    path from another address, goes to the application.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] == "http" and scope.get("path") == HEALTH_PATH and scope.get("method") in ("GET", "HEAD")
+                and loopback(scope.get("client"))):
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", b"text/plain"), (b"content-length", b"3"),
+                                    (b"cache-control", b"no-store")]})
+            await send({"type": "http.response.body", "body": b"ok\n" if scope["method"] == "GET" else b""})
+            return
+        await self.app(scope, receive, send)
+
+
+def loopback(client):
+    """True where the ASGI client of a request is an address of this container's loopback."""
+    if not client:
+        return False
+    try:
+        return ipaddress.ip_address(client[0]).is_loopback
+    except ValueError:
+        return False
 
 
 def forwarded_prefix(headers):
@@ -435,6 +478,16 @@ def llm_threads():
         raise ConfigurationError(str(error)) from error
 
 
+def resume_limit():
+    """MAESTRO_RESUME_LIMIT, checked at the start, so an invalid value stops it with its name."""
+    import maestro_resume
+
+    try:
+        return maestro_resume.limit()
+    except ValueError as error:
+        raise ConfigurationError(str(error)) from error
+
+
 def llm_timeout(app_dir):
     """services.llm_timeout_seconds of the configuration, checked at the start, so an invalid value stops it with its name.
 
@@ -494,6 +547,7 @@ def main():
     sys.path.insert(0, str(app_dir))
     # from the copy as well, the module launch.py then uses
     llm_threads()
+    resume_limit()
     llm_timeout(app_dir)
     launch = runpy.run_path(str(app_dir / "launch.py"), run_name="maestro_launch")
     launch["install_quiet_access_filter"]()
@@ -508,20 +562,20 @@ def main():
             raise SystemExit(1) from None
         app = maestro_users.UserScope(app, homes)
     print(f"[maestro-serve] Maestro listens on {HOST}:{PORT}", flush=True)
-    uvicorn.run(ForwardedPrefix(app), host=HOST, port=PORT)
+    uvicorn.run(HealthProbe(ForwardedPrefix(app)), host=HOST, port=PORT)
 
 
 def health():
-    """Exit code 0 when the interface answers: the HEALTHCHECK of the image.
+    """Exit code 0 when the server answers HEALTH_PATH, as bin/maestro-health checks.
 
-    Maestro mounts the interface at / as the very last step of its start, after
-    the engine, the API and the classic interface, so a 200 there means the
-    whole server is up.
+    The server listens only after launch.py has run to its end, so an answer
+    means the whole server is up. The HEALTHCHECK of the image runs
+    bin/maestro-health, which starts no interpreter.
     """
     import urllib.request
 
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=10) as response:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}{HEALTH_PATH}", timeout=10) as response:
             return 0 if response.status == 200 else 1
     except OSError as error:
         print(f"[maestro-serve] not healthy: {error}", flush=True)

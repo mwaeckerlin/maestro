@@ -3109,6 +3109,10 @@ def bind_launch(namespace, config):
     owner = job_owner(namespace)
     for name in ("_run_generation", "_run_editor_export"):
         namespace[name] = bound(at_work(namespace[name]), owner)
+    # maestro_resume keeps a recovered job without an owner held instead of running it bound to no user
+    import maestro_resume
+
+    namespace[maestro_resume.OWNER] = owner
 
     # every job of a user is recorded in the journal; upstream stops at 10,000
     namespace["_agent_access_backend"].journal.max_entries = sys.maxsize

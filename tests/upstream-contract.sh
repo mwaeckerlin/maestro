@@ -316,10 +316,34 @@ launch = Path(sys.argv[1])
 launch.write_text(launch.read_text(encoding="utf-8").replace("    if not groups:\n        return False\n", ""), encoding="utf-8")
 PYTHON
 result=$(cd "${MOVED}" && python3 -I "${PATCHER}" launch 2>&1)
-if [[ "${result}" == "upstream-patch: _check_model_downloaded in app/launch.py has 0 places 'if not groups: return False', expected one" ]]; then
+if [[ "${result}" == "upstream-patch: _check_model_downloaded in app/launch.py has 0 places 'if not groups: return False' and 0 places 'if ... _handler_files_downloaded(...): return False', expected one" ]]; then
     _pass "readiness_check_anchor_missing_stops_the_patch"
 else
     _fail "readiness_check_anchor_missing_stops_the_patch" "${result}"
+fi
+
+# upstream's readiness check of the files of chatterbox's handler asks the
+# family files instead, which also count an incomplete copy as missing
+HANDLER="${SOURCE}/handler"
+mkdir -p "${HANDLER}"
+cp -r "${SOURCE}/app-original" "${HANDLER}/app"
+python3 -I - "${HANDLER}/app/launch.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+launch = Path(sys.argv[1])
+launch.write_text(launch.read_text(encoding="utf-8").replace(
+    "    if not groups:\n        return False\n    return all(groups)\n",
+    "    if groups:\n        if not all(groups):\n            return False\n    else:\n"
+    "        file_defs = _handler_model_files(model_type)\n"
+    "        if not file_defs or not _handler_files_downloaded(file_defs):\n            return False\n    return True\n"),
+    encoding="utf-8")
+PYTHON
+result=$(cd "${HANDLER}" && python3 -I "${PATCHER}" launch > /dev/null 2>&1 && grep -n -e "_handler_files_downloaded" -e "family_files_present" app/launch.py)
+if [[ "${result}" =~ ^[0-9]+:"        if not _maestro_model_files.family_files_present(wgp, model_type):"$ ]]; then
+    _pass "readiness_check_of_the_handler_files_asks_the_family_files"
+else
+    _fail "readiness_check_of_the_handler_files_asks_the_family_files" "${result}"
 fi
 
 # a download loop that no longer walks the file list with zip stops the build
@@ -340,6 +364,227 @@ if [[ "${result}" == "upstream-patch: _download_model_files in app/launch.py no 
     _pass "download_loop_anchor_missing_stops_the_patch"
 else
     _fail "download_loop_anchor_missing_stops_the_patch" "${result}"
+fi
+
+# the Studio jobs launch.py recovers at its start go through maestro_resume,
+# which the server's startup then runs
+RESUME="${SOURCE}/resume"
+mkdir -p "${RESUME}/app/services/agent_access"
+cat > "${RESUME}/app/launch.py" << 'PYTHON'
+"""Maestro's server."""
+import threading
+from pathlib import Path
+
+from fastapi import FastAPI
+from services.job_lifecycle import register_terminal_listener, release_held, snapshot_job, try_start
+from services.studio_enhancement import StudioJobArchive
+
+api = FastAPI(title="Maestro API", version="1.0.0")
+_app_dir = "."
+_studio_job_archive = StudioJobArchive(Path(_app_dir) / "settings" / "studio_queue")
+_jobs: dict = _agent_access_backend.registry(_studio_job_archive.recover())
+register_terminal_listener(_studio_job_archive.save)
+
+
+def _run_held_studio_jobs(job_ids):
+    return job_ids
+
+
+def _run_generation(job_id):
+    return job_id
+
+
+def generate(job_id):
+    threading.Thread(target=_run_generation, args=(job_id,), daemon=False).start()
+PYTHON
+cat > "${RESUME}/app/services/studio_enhancement.py" << 'PYTHON'
+import json
+
+
+class StudioJobArchive:
+    def save(self, job, *_args):
+        with _disk_lock:
+            if job.get("dismissed"):
+                self.remove(job["id"])
+                return
+            if not self._eligible(job):
+                return
+            if job.get("enhancement"):
+                data = dict(job)
+            else:
+                data = {"id": job["id"]}
+            self.write(json.dumps(data))
+
+    @staticmethod
+    def _eligible(job):
+        return bool(job.get("enhancement")) or job.get("status") == "failed"
+
+    def recover(self):
+        result = {}
+        for job in self.saved():
+            if job['status'] in {'queued', 'running'}:
+                job.update(status='held', phase='', message='Recovered after restart — ready to resume')
+                if job['enhancement']['state'] == 'enhancing':
+                    job['enhancement']['state'] = 'pending'
+            result[job['id']] = job
+        return result
+PYTHON
+cat > "${RESUME}/app/services/agent_access/jobs.py" << 'PYTHON'
+class JobRegistry(dict):
+    def __setitem__(self, key, value):
+        is_new = key not in self
+        dict.__setitem__(self, key, value)
+        if is_new and self._on_insert is not None:
+            self._on_insert(key, value, None)
+PYTHON
+cp "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py"
+cp "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-original.py"
+cp "${RESUME}/app/services/agent_access/jobs.py" "${SOURCE}/resume-registry-original.py"
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1 && grep -n _maestro_resume app/launch.py)
+expected='upstream-patch: app/launch.py: the jobs _studio_job_archive.recover() holds at line 12 start with the server
+upstream-patch: app/services/studio_enhancement.py: StudioJobArchive keeps every job maestro_resume marks with all its parameters until it ends
+2:import maestro_resume as _maestro_resume
+13:_jobs: dict = _agent_access_backend.registry(_maestro_resume.recover(_studio_job_archive))
+14:api.add_event_handler("startup", lambda: _maestro_resume.resume(globals(), _studio_job_archive, _jobs))'
+if [[ "${result}" == "${expected}" ]]; then
+    _pass "resume_starts_the_recovered_jobs_with_the_server"
+else
+    _fail "resume_starts_the_recovered_jobs_with_the_server" "${result}"
+fi
+
+# the archive keeps an ordinary job maestro_resume marks with all its parameters
+# until it ends, and recovers it although it has no enhancement
+result=$(grep -n _maestro_resume "${RESUME}/app/services/studio_enhancement.py")
+expected='1:import maestro_resume as _maestro_resume
+8:            if _maestro_resume.leaves(job) and not self._eligible(job):
+16:            if job.get("enhancement") or _maestro_resume.kept(job):
+24:        return (bool(job.get("enhancement")) or job.get("status") == "failed") or _maestro_resume.kept(job)'
+if [[ "${result}" == "${expected}" ]] \
+    && grep -qxF "                if job.get('enhancement') and (job['enhancement']['state'] == 'enhancing'):" \
+        "${RESUME}/app/services/studio_enhancement.py"; then
+    _pass "resume_keeps_the_ordinary_jobs_in_the_archive"
+else
+    _fail "resume_keeps_the_ordinary_jobs_in_the_archive" "${result}"
+fi
+
+# a second run of the step stops the build instead of patching twice
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: app/launch.py is patched for the restart already" ]]; then
+    _pass "resume_twice_stops_the_patch"
+else
+    _fail "resume_twice_stops_the_patch" "${result}"
+fi
+
+# a recovery that no longer holds a queued or running job stops the build,
+# because what maestro_resume releases would then be unknown
+cp "${SOURCE}/resume-launch-original.py" "${RESUME}/app/launch.py"
+python3 -I - "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "status='held'", "status='interrupted'"), encoding="utf-8")
+PYTHON
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: StudioJobArchive.recover of app/services/studio_enhancement.py (line 22) no longer holds a saved job whose status is queued or running, which maestro_resume starts again" ]] \
+    && cmp -s "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py"; then
+    _pass "resume_without_the_hold_of_the_archive_stops_the_patch"
+else
+    _fail "resume_without_the_hold_of_the_archive_stops_the_patch" "${result}"
+fi
+
+# a launch.py that no longer recovers the archive into its jobs stops the build
+cp "${SOURCE}/resume-archive-original.py" "${RESUME}/app/services/studio_enhancement.py"
+python3 -I - "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "_studio_job_archive.recover()", "{}"), encoding="utf-8")
+PYTHON
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: app/launch.py calls _studio_job_archive.recover() 0 times at its top level, expected once" ]]; then
+    _pass "resume_without_the_recovery_stops_the_patch"
+else
+    _fail "resume_without_the_recovery_stops_the_patch" "${result}"
+fi
+
+# an archive that no longer writes a job with all its parameters in one place
+# stops the build, and neither file changes
+cp "${SOURCE}/resume-launch-original.py" "${RESUME}/app/launch.py"
+python3 -I - "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    'if job.get("enhancement"):', 'if job.get("enhancement") is not None:'), encoding="utf-8")
+PYTHON
+cp "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-changed.py"
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: StudioJobArchive.save of app/services/studio_enhancement.py (line 5) has 0 places 'if job.get(\"enhancement\"):', where it writes a job with all its parameters, expected one" ]] \
+    && cmp -s "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py" \
+    && cmp -s "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-changed.py"; then
+    _pass "resume_without_the_full_record_of_the_archive_stops_the_patch"
+else
+    _fail "resume_without_the_full_record_of_the_archive_stops_the_patch" "${result}"
+fi
+
+# a registry that no longer reports a new job stops the build, because a job
+# queued held would then not be kept
+cp "${SOURCE}/resume-archive-original.py" "${RESUME}/app/services/studio_enhancement.py"
+python3 -I - "${RESUME}/app/services/agent_access/jobs.py" "${SOURCE}/resume-registry-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "self._on_insert(key, value, None)", "pass"), encoding="utf-8")
+PYTHON
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: JobRegistry.__setitem__ of app/services/agent_access/jobs.py no longer calls self._on_insert, through which maestro_resume keeps a job queued held" ]] \
+    && cmp -s "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py" \
+    && cmp -s "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-original.py"; then
+    _pass "resume_without_the_insert_of_the_registry_stops_the_patch"
+else
+    _fail "resume_without_the_insert_of_the_registry_stops_the_patch" "${result}"
+fi
+
+# a launch.py whose terminal listener no longer saves the archive stops the
+# build, because a kept job that ended would then stay and run again
+cp "${SOURCE}/resume-registry-original.py" "${RESUME}/app/services/agent_access/jobs.py"
+python3 -I - "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "register_terminal_listener(_studio_job_archive.save)", "register_terminal_listener(print)"), encoding="utf-8")
+PYTHON
+cp "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-changed.py"
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: app/launch.py registers _studio_job_archive.save as a terminal listener 0 times at its top level, expected once: through it a kept job leaves the archive when it ends" ]] \
+    && cmp -s "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-changed.py" \
+    && cmp -s "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-original.py"; then
+    _pass "resume_without_the_terminal_listener_of_the_archive_stops_the_patch"
+else
+    _fail "resume_without_the_terminal_listener_of_the_archive_stops_the_patch" "${result}"
+fi
+
+# a Studio submission that starts _run_generation with more than the job id
+# stops the build, because maestro_resume keeps a queued job by its id alone
+python3 -I - "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-original.py" << 'PYTHON'
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(Path(sys.argv[2]).read_text(encoding="utf-8").replace(
+    "args=(job_id,)", "args=(job_id, True)"), encoding="utf-8")
+PYTHON
+cp "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-changed.py"
+result=$(cd "${RESUME}" && python3 -I "${PATCHER}" resume 2>&1)
+if [[ "${result}" == "upstream-patch: app/launch.py starts _run_generation at line 25 with more than the job id, where maestro_resume keeps a queued job by its id alone" ]] \
+    && cmp -s "${RESUME}/app/launch.py" "${SOURCE}/resume-launch-changed.py" \
+    && cmp -s "${RESUME}/app/services/studio_enhancement.py" "${SOURCE}/resume-archive-original.py"; then
+    _pass "resume_with_a_generation_started_with_more_than_its_id_stops_the_patch"
+else
+    _fail "resume_with_a_generation_started_with_more_than_its_id_stops_the_patch" "${result}"
 fi
 
 # every request to a chat completion address or to Anthropic waits as long as

@@ -41,6 +41,14 @@ if ! docker image inspect "${IMAGE}" > /dev/null 2>&1; then
     exit 1
 fi
 
+# The HEALTHCHECK starts the statically linked probe, no interpreter.
+HEALTHCHECK="$(docker image inspect --format '{{json .Config.Healthcheck.Test}}' "${IMAGE}" 2>&1)"
+if [[ "${HEALTHCHECK}" == '["CMD","/usr/local/bin/maestro-health"]' ]]; then
+    _pass "healthcheck_runs_the_static_probe"
+else
+    _fail "healthcheck_runs_the_static_probe" "the HEALTHCHECK is «${HEALTHCHECK}»"
+fi
+
 # A deployment may hand /state over as a directory the service owns with mode
 # 0700, as an encrypted scratch volume does; the start must work with exactly
 # that, so the volume gets it before the start. Docker copies owner and mode of

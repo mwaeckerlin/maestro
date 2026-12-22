@@ -42,7 +42,7 @@ from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-from maestro_serve import HOST, PORT, ForwardedPrefix  # noqa: E402
+from maestro_serve import HOST, PORT, ForwardedPrefix, HealthProbe  # noqa: E402
 from services import llm_service  # noqa: E402
 from services.studio_enhancement import (  # noqa: E402
     captured_settings, current_settings as enhancement_settings, enhancement_context, enhancement_warnings,
@@ -435,4 +435,4 @@ api.mount("/", StaticFiles(directory="/opt/maestro/src/ui/dist", html=True))
 
 if __name__ == "__main__":
     # The launcher's own address, which its HEALTHCHECK asks.
-    asyncio.run(uvicorn.Server(uvicorn.Config(ForwardedPrefix(api), host=HOST, port=PORT)).serve())
+    asyncio.run(uvicorn.Server(uvicorn.Config(HealthProbe(ForwardedPrefix(api)), host=HOST, port=PORT)).serve())
