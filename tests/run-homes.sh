@@ -41,7 +41,8 @@ else
     echo "==> Building the image under test and the test stack..."
     docker compose -f "$COMPOSE" build --quiet app
 fi
-docker compose -f "$COMPOSE" build --quiet
+# without profiles, so an active COMPOSE_PROFILES=build does not build app over the image under test
+COMPOSE_PROFILES= docker compose -f "$COMPOSE" build --quiet
 
 echo "==> Starting Authentik..."
 docker compose -f "$COMPOSE" up -d --wait --wait-timeout 900 authentik-db authentik authentik-worker

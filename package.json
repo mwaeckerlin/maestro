@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/maestro",
-  "version": "1.0.37",
+  "version": "1.0.38",
   "description": "Headless Docker image of the Maestro studio for image, video and music generation on NVIDIA GPUs",
   "scripts": {
     "build": "docker compose build || docker compose build || docker compose build",
@@ -17,11 +17,13 @@
     "test:owned": "bash tests/test-owned.sh",
     "test:compose": "bash tests/compose-contract.sh",
     "test:upstream": "bash tests/upstream-contract.sh",
-    "test:image": "bash tests/image-contract.sh mwaeckerlin/maestro && bash tests/run-runtime.sh",
+    "test:image": "bash tests/image-contract.sh mwaeckerlin/maestro && bash tests/run-runtime.sh mwaeckerlin/maestro",
     "test:start": "bash tests/run-start.sh mwaeckerlin/maestro",
     "test:e2e": "bash tests/run-e2e.sh",
     "test:e2e:image": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh",
     "test:e2e:image:songs": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_base_path.py test_system_panel.py test_song_writer.py",
+    "test:e2e:image:songs:long": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_base_path.py test_system_panel.py test_song_writer.py -k \"real_model or model_calls_answer or unload_for_a_job or chosen_model\"",
+    "test:e2e:image:songs:rest": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_base_path.py test_system_panel.py test_song_writer.py -k \"not (real_model or model_calls_answer or unload_for_a_job or chosen_model)\"",
     "test:e2e:image:enhancement": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-e2e.sh test_prompt_enhancement.py",
     "test:homes": "bash tests/run-homes.sh",
     "test:homes:image": "E2E_IMAGE=mwaeckerlin/maestro bash tests/run-homes.sh"
